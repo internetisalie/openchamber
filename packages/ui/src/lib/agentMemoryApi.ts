@@ -1,24 +1,23 @@
 /**
- * Client for the OpenChamber agent memory routes.
- *
- * The store is owned by the server (`packages/web/server/lib/agent-memory`).
- * This module only speaks HTTP and resolves no storage paths.
+ * Client for the opencode-simple-memory plugin's HTTP API, reached through the
+ * OpenCode server's plugin route. The plugin owns the store; this module only
+ * speaks HTTP and resolves no storage paths. The project's directory goes in the
+ * `x-opencode-directory` header, which selects the plugin's project store.
  *
  * Every function throws on failure. An authoritative read must never resolve to
  * an empty list a caller could mistake for "the agent remembers nothing" — that
  * reading is exactly what would make the user think memory had been lost.
  *
- * A 404 is the one exception, and it means the feature is switched off rather
- * than that the entry is missing: the server disables the whole surface, so
- * callers translate it into `disabled` instead of an error.
+ * A plugin that is absent or unreachable is an error, never an empty list.
  */
 
-import { z } from 'zod';
-
-import { createProjectIdFromPath } from './projectId';
+import { requestGuestPluginRoute } from './opencode/guest-plugin-request';
 import { runtimeFetch } from './runtime-fetch';
 
-export type AgentMemoryType = 'fact' | 'preference' | 'reference';
+const PLUGIN_ID = 'opencode-simple-memory';
+
+/** The plugin's own type vocabulary; kept verbatim, never mapped. */
+export type AgentMemoryType = string;
 export type AgentMemoryScope = 'global' | 'project';
 
 export interface AgentMemoryEntry {
@@ -64,11 +63,11 @@ export interface AgentMemoryDream {
   toDocs: string[];
 }
 
-/** Mirrors the server's clamps, so the editor stops where storage would cut. */
-export const AGENT_MEMORY_TITLE_MAX_LENGTH = 120;
-export const AGENT_MEMORY_BODY_MAX_LENGTH = 2000;
+/** The plugin caps a title at 200 characters; its body limit is 64 KiB. */
+export const AGENT_MEMORY_TITLE_MAX_LENGTH = 200;
+export const AGENT_MEMORY_BODY_MAX_LENGTH = 16000;
 
-/** Raised when the server reports the whole memory surface as switched off. */
+/** Kept for the store's contract; the plugin has no switched-off state. */
 export class AgentMemoryDisabledError extends Error {
   constructor() {
     super('Agent memory is disabled');
@@ -76,171 +75,160 @@ export class AgentMemoryDisabledError extends Error {
   }
 }
 
-const BASE_PATH = '/api/agent-memory';
+type RuntimeFetch = typeof runtimeFetch;
 
-/**
- * Mirrors the server: the storage id comes from the project path, not from
- * `project.id`, because the path-derived id is what names the file on disk.
- */
-const resolveMemoryProjectId = (projectPath: string | null | undefined): string => {
+const NO_PROJECT_PATH = 'Project memory needs a resolvable project path';
+
+const directoryFor = (scope: AgentMemoryScope, projectPath: string | null | undefined): string => {
   const trimmed = typeof projectPath === 'string' ? projectPath.trim() : '';
-  return trimmed ? createProjectIdFromPath(trimmed) : '';
+  if (scope === 'project' && !trimmed) {
+    throw new Error(NO_PROJECT_PATH);
+  }
+  // Global entries ignore the directory, but the host still wants one.
+  return trimmed;
 };
 
-const scopeQuery = (scope: AgentMemoryScope, projectId: string): string => {
-  if (scope === 'global') {
-    return 'scope=global';
-  }
-  if (!projectId) {
-    throw new Error('Project memory needs a resolvable project path');
-  }
-  return `scope=project&projectId=${encodeURIComponent(projectId)}`;
-};
-
-interface ErrorPayload {
-  error?: unknown;
-  disabled?: unknown;
-}
-
-/**
- * A 404 alone does not mean the feature is off — a deleted entry answers 404
- * too. Only the server's explicit `disabled` flag distinguishes them.
- */
-const failed = async (response: Response, fallback: string): Promise<never> => {
-  let payload: ErrorPayload | null = null;
+const failure = (status: number, body: string): Error => {
   try {
-    payload = await response.json() as ErrorPayload | null;
+    const payload = JSON.parse(body) as { error?: unknown } | null;
+    if (typeof payload?.error === 'string' && payload.error.trim()) {
+      return new Error(payload.error);
+    }
   } catch {
     // Fall through to the generic message.
   }
-  if (response.status === 404 && payload?.disabled === true) {
-    throw new AgentMemoryDisabledError();
-  }
-  const message = typeof payload?.error === 'string' && payload.error.trim()
-    ? payload.error
-    : `${fallback} (${response.status})`;
-  throw new Error(message);
+  return new Error(`Memory plugin request failed (${status})`);
 };
 
-const parseEntry = (value: unknown): AgentMemoryEntry | null => {
-  const record = value as Partial<AgentMemoryEntry> | null;
-  if (!record || typeof record !== 'object') {
-    return null;
+const request = async (
+  fetcher: RuntimeFetch | undefined,
+  directory: string,
+  method: 'GET' | 'PATCH' | 'DELETE',
+  path: string,
+  query: Record<string, string>,
+  body?: unknown,
+): Promise<string> => {
+  const result = await requestGuestPluginRoute(
+    {
+      pluginId: PLUGIN_ID,
+      method,
+      path,
+      query,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    },
+    directory,
+    fetcher,
+  );
+  if (result.status !== 200) {
+    throw failure(result.status, result.body);
   }
-  if (typeof record.id !== 'string' || typeof record.title !== 'string' || typeof record.body !== 'string') {
-    return null;
+  return result.body;
+};
+
+const REQUIRED_STRINGS = ['id', 'title', 'type', 'content'] as const;
+const REQUIRED_DATES = ['createdAt', 'updatedAt'] as const;
+
+/** Decodes the six members this tab needs and keeps an unknown `type`. */
+const parsePluginRecord = (value: unknown): AgentMemoryEntry => {
+  const record = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  const malformed = (key: string) => new Error(`Malformed memory record: ${key}`);
+  for (const key of REQUIRED_STRINGS) {
+    if (typeof record[key] !== 'string') throw malformed(key);
+  }
+  const dates: Record<string, number> = {};
+  for (const key of REQUIRED_DATES) {
+    const raw = record[key];
+    const parsed = typeof raw === 'string' ? Date.parse(raw) : Number.NaN;
+    if (Number.isNaN(parsed)) throw malformed(key);
+    dates[key] = parsed;
   }
   return {
-    id: record.id,
-    title: record.title,
-    body: record.body,
-    type: record.type === 'preference' || record.type === 'reference' ? record.type : 'fact',
-    createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
-    updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : 0,
-    ...(record.flagged === true ? { flagged: true } : {}),
-    ...(typeof record.sessionId === 'string' ? { sessionId: record.sessionId } : {}),
+    id: record.id as string,
+    title: record.title as string,
+    body: record.content as string,
+    type: record.type as string,
+    createdAt: dates.createdAt,
+    updatedAt: dates.updatedAt,
   };
 };
 
-const parseEntries = (value: unknown): AgentMemoryEntry[] => (
-  Array.isArray(value) ? value.map(parseEntry).filter((entry): entry is AgentMemoryEntry => entry !== null) : []
-);
+const parseJson = (body: string): unknown => {
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error('Malformed memory response');
+  }
+};
+
+const readScope = async (
+  fetcher: RuntimeFetch | undefined,
+  scope: AgentMemoryScope,
+  projectPath: string | null,
+): Promise<AgentMemoryEntry[]> => {
+  const body = await request(fetcher, directoryFor(scope, projectPath), 'GET', '/memories', { scope });
+  const payload = parseJson(body) as { memories?: unknown } | null;
+  if (!payload || !Array.isArray(payload.memories)) {
+    throw new Error('Malformed memory response');
+  }
+  return payload.memories.map(parsePluginRecord);
+};
 
 /**
- * Both scopes in one request. Two requests would let one scope render while the
- * other is still in flight, which reads as memory that has gone missing.
+ * Both scopes, read in parallel. One scope failing keeps the other; both
+ * failing throws the global scope's error.
  */
 export const fetchAgentMemory = async (
   projectPath: string | null,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; fetcher?: RuntimeFetch } = {},
 ): Promise<AgentMemorySnapshot> => {
-  const projectId = resolveMemoryProjectId(projectPath);
-  const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
-  const response = await runtimeFetch(`${BASE_PATH}/all${query}`, {
-    cache: 'no-store',
-    signal: options.signal,
-  });
-  if (!response.ok) {
-    return failed(response, 'Failed to load agent memory');
-  }
-
-  const payload = await response.json() as Record<string, unknown> | null;
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Malformed agent memory response');
+  const hasProject = typeof projectPath === 'string' && projectPath.trim() !== '';
+  const [global, project] = await Promise.allSettled([
+    readScope(options.fetcher, 'global', projectPath),
+    hasProject ? readScope(options.fetcher, 'project', projectPath) : Promise.resolve([] as AgentMemoryEntry[]),
+  ]);
+  if (global.status === 'rejected' && project.status === 'rejected') {
+    throw global.reason;
   }
   return {
-    global: parseEntries(payload.global),
-    project: parseEntries(payload.project),
-    globalFailed: payload.globalFailed === true,
-    projectFailed: payload.projectFailed === true,
-    dream: dreamsSchema.parse(payload.dream ?? {}),
+    global: global.status === 'fulfilled' ? global.value : [],
+    project: project.status === 'fulfilled' ? project.value : [],
+    globalFailed: global.status === 'rejected',
+    projectFailed: project.status === 'rejected',
+    dream: { global: null, project: null },
   };
 };
 
-const dreamCountSchema = z.number().int().nonnegative().catch(0);
-const dreamSchema = z.object({
-  finishedAt: z.number(),
-  status: z.enum(['done', 'failed']).catch('done'),
-  merged: dreamCountSchema,
-  removed: dreamCountSchema,
-  rewritten: dreamCountSchema,
-  undone: z.boolean().catch(false),
-  canUndo: z.boolean().catch(false),
-  toDocs: z.array(z.string()).catch([]),
-});
-/** Each scope's last pass; one that cannot be read shows as none, never fails the load. */
-const dreamsSchema = z.object({
-  global: dreamSchema.nullable().catch(null),
-  project: dreamSchema.nullable().catch(null),
-}).catch({ global: null, project: null });
-
-/** Puts the scope back as the last dreaming pass found it, keeping what was written since. */
+/** The plugin has no dreaming pass, so there is never one to undo. */
 export const undoAgentMemoryDream = async (
-  scope: AgentMemoryScope,
-  projectPath: string | null,
+  _scope: AgentMemoryScope,
+  _projectPath: string | null,
 ): Promise<void> => {
-  const query = scopeQuery(scope, resolveMemoryProjectId(projectPath));
-  const response = await runtimeFetch(`${BASE_PATH}/dream/undo?${query}`, { method: 'POST' });
-  if (!response.ok) {
-    await failed(response, 'Failed to undo the memory tidy-up');
-  }
+  throw new Error('The memory plugin has no tidy-up to undo');
 };
 
-/** A user correction from the panel; the agent rewrites by saving again. */
+/** A user correction from the panel. `type` is never sent: the plugin keeps the stored one. */
 export const updateAgentMemory = async (
   scope: AgentMemoryScope,
   projectPath: string | null,
   memoryId: string,
-  patch: { title?: string; body?: string; type?: AgentMemoryType },
+  patch: { title?: string; body?: string },
+  fetcher?: RuntimeFetch,
 ): Promise<AgentMemoryEntry> => {
-  const query = scopeQuery(scope, resolveMemoryProjectId(projectPath));
-  const response = await runtimeFetch(`${BASE_PATH}/${encodeURIComponent(memoryId)}?${query}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  if (!response.ok) {
-    return failed(response, 'Failed to save memory');
-  }
-
-  const payload = await response.json() as { entry?: unknown } | null;
-  const entry = parseEntry(payload?.entry);
-  if (!entry) {
-    throw new Error('Malformed agent memory response');
-  }
-  return entry;
+  const directory = directoryFor(scope, projectPath);
+  const payload: Record<string, string> = { scope };
+  if (patch.title !== undefined) payload.title = patch.title;
+  if (patch.body !== undefined) payload.content = patch.body;
+  const body = await request(fetcher, directory, 'PATCH', `/memories/${encodeURIComponent(memoryId)}`, {}, payload);
+  const reply = parseJson(body) as { memory?: unknown } | null;
+  return parsePluginRecord(reply?.memory);
 };
 
 export const deleteAgentMemory = async (
   scope: AgentMemoryScope,
   projectPath: string | null,
   memoryId: string,
+  fetcher?: RuntimeFetch,
 ): Promise<void> => {
-  const query = scopeQuery(scope, resolveMemoryProjectId(projectPath));
-  const response = await runtimeFetch(`${BASE_PATH}/${encodeURIComponent(memoryId)}?${query}`, {
-    method: 'DELETE',
-  });
-  if (!response.ok) {
-    await failed(response, 'Failed to delete memory');
-  }
+  const directory = directoryFor(scope, projectPath);
+  await request(fetcher, directory, 'DELETE', `/memories/${encodeURIComponent(memoryId)}`, { scope });
 };
