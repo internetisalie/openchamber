@@ -10,7 +10,6 @@ import { KnowledgeCard } from './KnowledgeCard';
 import { KnowledgeEntryView } from './KnowledgeEntryView';
 import { KnowledgeSplit } from './KnowledgeSplit';
 import { KnowledgeMenu } from './KnowledgeActions';
-import { ButtonTooltip } from '@/components/ui/action-toolbar';
 import { memoryDeleteKey, scheduleKnowledgeDelete, usePendingKnowledgeDeletes } from './pendingKnowledgeDeletes';
 import { Icon } from '@/components/icon/Icon';
 import { getCurrentIntlLocale, useI18n } from '@/lib/i18n';
@@ -19,64 +18,7 @@ import { classifyMemory, memoryViewKey, type MemoryBadge } from '@/lib/agentMemo
 import { cn } from '@/lib/utils';
 import { selectProjectMemoryForPath, useAgentMemoryStore } from '@/stores/useAgentMemoryStore';
 import { useUIStore } from '@/stores/useUIStore';
-import { startMemoryTidy, startMemoryToDocs } from './memoryTidy';
-
-/**
- * Starts the tidy-up session. Offered only while both scopes are loaded for
- * this project: a store that failed to load would reach the agent as empty,
- * and it would tidy against half the data.
- */
-const MemoryTidyButton: React.FC<{ projectPath: string | null }> = ({ projectPath }) => {
-  const { t } = useI18n();
-  const [starting, setStarting] = React.useState(false);
-  const ready = useAgentMemoryStore((state) => (
-    Boolean(projectPath)
-    && state.loaded
-    && !state.loading
-    && !state.globalFailed
-    && !state.projectFailed
-    && state.projectPath === projectPath
-    && state.global.length + state.project.length > 0
-  ));
-
-  const handleClick = async () => {
-    if (!projectPath || starting) return;
-    const { global, project } = useAgentMemoryStore.getState();
-    setStarting(true);
-    try {
-      const outcome = await startMemoryTidy({
-        projectPath,
-        title: t('rightSidebar.contextNotesTodo.memory.tidy.sessionTitle'),
-        memory: { global, project },
-      });
-      if (!outcome.ok) {
-        toast.error(t(outcome.reason === 'no-model'
-          ? 'rightSidebar.contextNotesTodo.memory.tidy.noModel'
-          : 'rightSidebar.contextNotesTodo.memory.tidy.failed'));
-      }
-    } catch {
-      toast.error(t('rightSidebar.contextNotesTodo.memory.tidy.failed'));
-    } finally {
-      setStarting(false);
-    }
-  };
-
-  return (
-    <ButtonTooltip label={t('contextTooltips.workspace.memory.tidy')} className="ms-auto shrink-0">
-      <Button
-        type="button"
-        variant="outline"
-        size="xs"
-        disabled={!ready || starting}
-        onClick={() => void handleClick()}
-        className="gap-1 border-[var(--status-info-border)] bg-[var(--status-info-background)] text-[var(--status-info)] hover:bg-[var(--status-info-background)] hover:text-[var(--status-info)]"
-      >
-        <Icon name={starting ? 'loader-4' : 'brush'} className={cn('size-3.5', starting && 'animate-spin')} />
-        {t('rightSidebar.contextNotesTodo.memory.tidy.action')}
-      </Button>
-    </ButtonTooltip>
-  );
-};
+import { startMemoryToDocs } from './memoryTidy';
 
 /**
  * The last dreaming pass of the scope on show: one quiet line with an undo,
@@ -188,10 +130,14 @@ const MemoryBadgePill: React.FC<{ badge: MemoryBadge }> = ({ badge }) => {
   );
 };
 
+const TRANSLATED_MEMORY_TYPES = new Set(['fact', 'preference', 'reference']);
+
 /** Type and the withheld warning: the card footer and the open entry's toolbar. */
 const MemoryMeta: React.FC<{ entry: AgentMemoryEntry; scopeLabel?: string }> = ({ entry, scopeLabel }) => {
   const { t } = useI18n();
-  const typeLabel = t(`rightSidebar.contextNotesTodo.memory.type.${entry.type}` as Parameters<typeof t>[0]);
+  const typeLabel = TRANSLATED_MEMORY_TYPES.has(entry.type)
+    ? t(`rightSidebar.contextNotesTodo.memory.type.${entry.type}` as Parameters<typeof t>[0])
+    : entry.type;
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 typography-micro text-muted-foreground">
       {scopeLabel ? (
@@ -401,6 +347,10 @@ export const MemorySection: React.FC<{
   const projectFailed = useAgentMemoryStore((state) => state.projectFailed);
   const deleteEntry = useAgentMemoryStore((state) => state.deleteEntry);
   const saveEntry = useAgentMemoryStore((state) => state.saveEntry);
+  const load = useAgentMemoryStore((state) => state.load);
+  React.useEffect(() => {
+    void load(projectPath);
+  }, [load, projectPath]);
   const markViewed = useUIStore((state) => state.markAgentMemoryViewed);
   const pendingDeletes = usePendingKnowledgeDeletes();
 
@@ -560,7 +510,6 @@ export const MemorySection: React.FC<{
             </Tooltip>
           ))}
         </div>
-        <MemoryTidyButton projectPath={projectPath} />
       </div>
 
       {scopeDream ? <DreamLine dream={scopeDream} undoing={undoing} onUndo={() => void handleUndoDream()} /> : null}

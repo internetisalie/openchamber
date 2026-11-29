@@ -387,15 +387,25 @@ describe('managed OpenCode config file', () => {
     expect(entries).toContain(MANAGED_CONFIG_FILE_NAME);
   });
 
-  it('injects the memory tool only once the user turns it on', async () => {
-    const toolsOff = { agentControlToolEnabled: false, agentScheduleToolEnabled: false, agentWebToolEnabled: false, agentKnowledgeToolEnabled: false, agentRenderToolEnabled: false, agentSecretToolEnabled: false };
-    const unset = await createHarness({ settings: toolsOff });
-    await unset.runtime.buildManagedChildEnv();
-    expect(unset.agentToolRuntime.materializePlugin).not.toHaveBeenCalled();
-
+  it('never injects the memory tool, even with the memory setting on', async () => {
+    // Notify stays on so the plugin is materialized and its flags can be read.
+    const toolsOff = { agentControlToolEnabled: false, agentScheduleToolEnabled: false, agentWebToolEnabled: false, agentKnowledgeToolEnabled: false, agentRenderToolEnabled: false, agentSecretToolEnabled: false, agentNotifyToolEnabled: true };
     const on = await createHarness({ settings: { ...toolsOff, agentMemoryToolEnabled: true } });
     await on.runtime.buildManagedChildEnv();
-    expect(on.agentToolRuntime.materializePlugin).toHaveBeenCalledWith(expect.objectContaining({ includeMemory: true }));
+    expect(on.agentToolRuntime.materializePlugin).toHaveBeenCalledWith({
+      includeControl: false,
+      includeSchedule: false,
+      includeWeb: false,
+      includeMemory: false,
+      includeKnowledge: false,
+      includeNotify: true,
+      includeRender: false,
+      includeShare: false,
+      includeImage: false,
+      includeSecret: false,
+      includeUsage: false,
+      includeWorkflow: false,
+    });
   });
 
   it('injects the workflow tool only once the user turns it on', async () => {

@@ -12,7 +12,6 @@
 import { create } from 'zustand';
 
 import {
-  AgentMemoryDisabledError,
   deleteAgentMemory,
   fetchAgentMemory,
   undoAgentMemoryDream,
@@ -162,14 +161,6 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
       });
     } catch (error) {
       if (requestId !== loadSequence) return;
-      if (error instanceof AgentMemoryDisabledError) {
-        // Switched off is not a failure. Clearing the lists is right here and
-        // only here: with the feature off there is nothing for the user to act
-        // on, and the tab that would show them is gone too. The path is kept so
-        // a later refresh knows which store to re-read.
-        set({ ...EMPTY_STATE, projectPath, disabled: true, loaded: true });
-        return;
-      }
       // Whatever was loaded before stays. Only the error is new.
       set({
         loading: false,
@@ -187,7 +178,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
   saveEntry: async (scope, memoryId, patch) => enqueueWrite(async () => {
     const previous = listFor(get(), scope);
     try {
-      const saved = await updateAgentMemory(scope, get().projectPath, memoryId, patch);
+      const saved = await updateAgentMemory({ scope, projectPath: get().projectPath, memoryId }, patch);
       set(withList(scope, listFor(get(), scope).map((entry) => (entry.id === memoryId ? saved : entry))));
       return true;
     } catch (error) {
@@ -202,7 +193,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
     if (ownsList()) set(withList(scope, previous.filter((entry) => entry.id !== memoryId)));
 
     try {
-      await deleteAgentMemory(scope, projectPath, memoryId);
+      await deleteAgentMemory({ scope, projectPath, memoryId });
       return true;
     } catch (error) {
       if (ownsList()) set(withList(scope, previous));
