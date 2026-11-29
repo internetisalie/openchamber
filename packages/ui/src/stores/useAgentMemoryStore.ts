@@ -187,7 +187,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
   saveEntry: async (scope, memoryId, patch) => enqueueWrite(async () => {
     const previous = listFor(get(), scope);
     try {
-      const saved = await updateAgentMemory(scope, get().projectPath, memoryId, patch);
+      const saved = await updateAgentMemory({ scope, projectPath: get().projectPath, memoryId }, patch);
       set(withList(scope, listFor(get(), scope).map((entry) => (entry.id === memoryId ? saved : entry))));
       return true;
     } catch (error) {
@@ -202,7 +202,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
     if (ownsList()) set(withList(scope, previous.filter((entry) => entry.id !== memoryId)));
 
     try {
-      await deleteAgentMemory(scope, projectPath, memoryId);
+      await deleteAgentMemory({ scope, projectPath, memoryId });
       return true;
     } catch (error) {
       if (ownsList()) set(withList(scope, previous));

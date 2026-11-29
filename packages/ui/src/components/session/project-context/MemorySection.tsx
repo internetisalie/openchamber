@@ -130,12 +130,11 @@ const MemoryBadgePill: React.FC<{ badge: MemoryBadge }> = ({ badge }) => {
   );
 };
 
-/** Type and the withheld warning: the card footer and the open entry's toolbar. */
 const TRANSLATED_MEMORY_TYPES = new Set(['fact', 'preference', 'reference']);
 
+/** Type and the withheld warning: the card footer and the open entry's toolbar. */
 const MemoryMeta: React.FC<{ entry: AgentMemoryEntry; scopeLabel?: string }> = ({ entry, scopeLabel }) => {
   const { t } = useI18n();
-  // The plugin's own types are shown as stored; only the three the tab always knew are translated.
   const typeLabel = TRANSLATED_MEMORY_TYPES.has(entry.type)
     ? t(`rightSidebar.contextNotesTodo.memory.type.${entry.type}` as Parameters<typeof t>[0])
     : entry.type;

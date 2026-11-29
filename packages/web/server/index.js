@@ -1218,7 +1218,6 @@ const sessionKnowledgeRuntime = createSessionKnowledgeRuntime({
   // reference here would read it before it exists.
   resolveProjectId: (directory) => resolveMemoryProjectId(directory),
   isAgentMemoryEnabled,
-  // No agent is given OpenChamber's own memory tool; the opencode-simple-memory plugin is the only one.
   isMemoryToolAvailable: async () => false,
   isSessionLinkingAvailable: async () => {
     if (isExternalOpenCode || ENV_SKIP_OPENCODE_START) return false;

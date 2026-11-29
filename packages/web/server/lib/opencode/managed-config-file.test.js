@@ -392,12 +392,20 @@ describe('managed OpenCode config file', () => {
     const toolsOff = { agentControlToolEnabled: false, agentScheduleToolEnabled: false, agentWebToolEnabled: false, agentKnowledgeToolEnabled: false, agentRenderToolEnabled: false, agentSecretToolEnabled: false, agentNotifyToolEnabled: true };
     const on = await createHarness({ settings: { ...toolsOff, agentMemoryToolEnabled: true } });
     await on.runtime.buildManagedChildEnv();
-    expect(on.agentToolRuntime.materializePlugin).toHaveBeenCalledWith(expect.objectContaining({
-      includeMemory: false,
-      includeNotify: true,
+    expect(on.agentToolRuntime.materializePlugin).toHaveBeenCalledWith({
       includeControl: false,
+      includeSchedule: false,
+      includeWeb: false,
+      includeMemory: false,
       includeKnowledge: false,
-    }));
+      includeNotify: true,
+      includeRender: false,
+      includeShare: false,
+      includeImage: false,
+      includeSecret: false,
+      includeUsage: false,
+      includeWorkflow: false,
+    });
   });
 
   it('injects the workflow tool only once the user turns it on', async () => {

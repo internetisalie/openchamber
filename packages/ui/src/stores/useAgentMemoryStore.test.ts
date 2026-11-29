@@ -38,18 +38,16 @@ let lastDeletePath: string | null = null;
 mock.module('@/lib/agentMemoryApi', () => ({
   AgentMemoryDisabledError,
   fetchAgentMemory: () => readImpl(),
-  deleteAgentMemory: (_scope: string, projectPath: string | null) => {
-    lastDeletePath = projectPath;
+  deleteAgentMemory: (target: { projectPath: string | null }) => {
+    lastDeletePath = target.projectPath;
     return deleteImpl();
   },
   updateAgentMemory: (
-    _scope: string,
-    _projectPath: string | null,
-    memoryId: string,
+    target: { memoryId: string },
     patch: Record<string, unknown>,
   ) => {
     lastPatch = patch;
-    return updateImpl(memoryId, patch);
+    return updateImpl(target.memoryId, patch);
   },
 }));
 

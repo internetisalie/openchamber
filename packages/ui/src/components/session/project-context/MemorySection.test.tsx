@@ -90,10 +90,9 @@ test('opening the tab reads the plugin for the project and labels types as store
   ]);
   expect(requests.map((request) => request.directory)).toEqual(['%2Frepo', '%2Frepo']);
 
-  // `preference` is translated (English reads the same); `decision` is the plugin's own word, shown verbatim.
-  const text = host.textContent ?? '';
-  expect(text).toContain('Prefers tabs');
-  expect(text).toContain('preference');
-  expect(text).toContain('decision');
+  const labels = [...host.querySelectorAll('span')].map((element) => element.textContent);
+  expect(labels).toContain('preference');
+  expect(labels).toContain('decision');
+  expect(host.textContent).toContain('Prefers tabs');
   await act(async () => root.unmount());
 });

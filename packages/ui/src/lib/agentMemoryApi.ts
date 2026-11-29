@@ -67,7 +67,7 @@ export interface AgentMemoryDream {
 export const AGENT_MEMORY_TITLE_MAX_LENGTH = 200;
 export const AGENT_MEMORY_BODY_MAX_LENGTH = 16000;
 
-/** Kept for the store's contract; the plugin has no switched-off state. */
+/** Thrown when the memory feature is switched off. */
 export class AgentMemoryDisabledError extends Error {
   constructor() {
     super('Agent memory is disabled');
@@ -84,7 +84,6 @@ const directoryFor = (scope: AgentMemoryScope, projectPath: string | null | unde
   if (scope === 'project' && !trimmed) {
     throw new Error(NO_PROJECT_PATH);
   }
-  // Global entries ignore the directory, but the host still wants one.
   return trimmed;
 };
 
@@ -100,24 +99,26 @@ const failure = (status: number, body: string): Error => {
   return new Error(`Memory plugin request failed (${status})`);
 };
 
-const request = async (
-  fetcher: RuntimeFetch | undefined,
-  directory: string,
-  method: 'GET' | 'PATCH' | 'DELETE',
-  path: string,
-  query: Record<string, string>,
-  body?: unknown,
-): Promise<string> => {
+interface PluginCall {
+  fetcher: RuntimeFetch | undefined;
+  directory: string;
+  method: 'GET' | 'PATCH' | 'DELETE';
+  path: string;
+  query: Record<string, string>;
+  body?: unknown;
+}
+
+const request = async (call: PluginCall): Promise<string> => {
   const result = await requestGuestPluginRoute(
     {
       pluginId: PLUGIN_ID,
-      method,
-      path,
-      query,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      method: call.method,
+      path: call.path,
+      query: call.query,
+      body: call.body === undefined ? undefined : JSON.stringify(call.body),
     },
-    directory,
-    fetcher,
+    call.directory,
+    call.fetcher,
   );
   if (result.status !== 200) {
     throw failure(result.status, result.body);
@@ -165,7 +166,13 @@ const readScope = async (
   scope: AgentMemoryScope,
   projectPath: string | null,
 ): Promise<AgentMemoryEntry[]> => {
-  const body = await request(fetcher, directoryFor(scope, projectPath), 'GET', '/memories', { scope });
+  const body = await request({
+    fetcher,
+    directory: directoryFor(scope, projectPath),
+    method: 'GET',
+    path: '/memories',
+    query: { scope },
+  });
   const payload = parseJson(body) as { memories?: unknown } | null;
   if (!payload || !Array.isArray(payload.memories)) {
     throw new Error('Malformed memory response');
@@ -206,29 +213,48 @@ export const undoAgentMemoryDream = async (
   throw new Error('The memory plugin has no tidy-up to undo');
 };
 
+export interface AgentMemoryTarget {
+  scope: AgentMemoryScope;
+  projectPath: string | null;
+  memoryId: string;
+}
+
+interface AgentMemoryCallOptions {
+  fetcher?: RuntimeFetch;
+}
+
 /** A user correction from the panel. `type` is never sent: the plugin keeps the stored one. */
 export const updateAgentMemory = async (
-  scope: AgentMemoryScope,
-  projectPath: string | null,
-  memoryId: string,
+  target: AgentMemoryTarget,
   patch: { title?: string; body?: string },
-  fetcher?: RuntimeFetch,
+  options: AgentMemoryCallOptions = {},
 ): Promise<AgentMemoryEntry> => {
-  const directory = directoryFor(scope, projectPath);
-  const payload: Record<string, string> = { scope };
+  const directory = directoryFor(target.scope, target.projectPath);
+  const payload: Record<string, string> = { scope: target.scope };
   if (patch.title !== undefined) payload.title = patch.title;
   if (patch.body !== undefined) payload.content = patch.body;
-  const body = await request(fetcher, directory, 'PATCH', `/memories/${encodeURIComponent(memoryId)}`, {}, payload);
+  const body = await request({
+    fetcher: options.fetcher,
+    directory,
+    method: 'PATCH',
+    path: `/memories/${encodeURIComponent(target.memoryId)}`,
+    query: {},
+    body: payload,
+  });
   const reply = parseJson(body) as { memory?: unknown } | null;
   return parsePluginRecord(reply?.memory);
 };
 
 export const deleteAgentMemory = async (
-  scope: AgentMemoryScope,
-  projectPath: string | null,
-  memoryId: string,
-  fetcher?: RuntimeFetch,
+  target: AgentMemoryTarget,
+  options: AgentMemoryCallOptions = {},
 ): Promise<void> => {
-  const directory = directoryFor(scope, projectPath);
-  await request(fetcher, directory, 'DELETE', `/memories/${encodeURIComponent(memoryId)}`, { scope });
+  const directory = directoryFor(target.scope, target.projectPath);
+  await request({
+    fetcher: options.fetcher,
+    directory,
+    method: 'DELETE',
+    path: `/memories/${encodeURIComponent(target.memoryId)}`,
+    query: { scope: target.scope },
+  });
 };

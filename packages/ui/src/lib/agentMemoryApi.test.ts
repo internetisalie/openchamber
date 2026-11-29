@@ -125,7 +125,8 @@ describe('fetchAgentMemory', () => {
 describe('updateAgentMemory', () => {
   test('sends scope, title and content only, then reports the plugin error', async () => {
     const ok = fakeFetcher(() => fixtures.patch);
-    const entry = await updateAgentMemory('project', '/repo', ID, { title: 'T', body: 'B' }, ok.fetcher);
+    const target = { scope: 'project', projectPath: '/repo', memoryId: ID } as const;
+    const entry = await updateAgentMemory(target, { title: 'T', body: 'B' }, { fetcher: ok.fetcher });
     expect(ok.seen).toHaveLength(1);
     expect(ok.seen[0]).toEqual({
       url: `/api/plugins/opencode-simple-memory/memories/${ID}`,
@@ -133,16 +134,23 @@ describe('updateAgentMemory', () => {
       directory: '%2Frepo',
       body: '{"scope":"project","title":"T","content":"B"}',
     });
-    expect(entry).toMatchObject({ id: ID, title: 'T', body: 'B', type: 'preference' });
+    expect(entry).toEqual({
+      id: ID,
+      title: 'T',
+      body: 'B',
+      type: 'preference',
+      createdAt: Date.parse('2026-11-29T17:21:19.835Z'),
+      updatedAt: Date.parse('2026-11-29T17:21:19.839Z'),
+    });
 
     const missing = fakeFetcher(() => fixtures.missing);
-    await expect(updateAgentMemory('project', '/repo', ID, { title: 'T', body: 'B' }, missing.fetcher))
+    await expect(updateAgentMemory(target, { title: 'T', body: 'B' }, { fetcher: missing.fetcher }))
       .rejects.toThrow('Memory not found');
   });
 
   test('a project scope with no path is refused before any request', async () => {
     const { fetcher, seen } = fakeFetcher(() => fixtures.patch);
-    await expect(updateAgentMemory('project', null, ID, { title: 'T' }, fetcher))
+    await expect(updateAgentMemory({ scope: 'project', projectPath: null, memoryId: ID }, { title: 'T' }, { fetcher }))
       .rejects.toThrow('Project memory needs a resolvable project path');
     expect(seen).toHaveLength(0);
   });
@@ -151,14 +159,17 @@ describe('updateAgentMemory', () => {
 describe('deleteAgentMemory', () => {
   test('deletes in the scope, then reports the status when the body names no error', async () => {
     const ok = fakeFetcher(() => fixtures.deleted);
-    await deleteAgentMemory('global', '/repo', fixtures.globalId, ok.fetcher);
-    expect(ok.seen[0]).toMatchObject({
+    const target = { scope: 'global', projectPath: '/repo', memoryId: fixtures.globalId } as const;
+    await deleteAgentMemory(target, { fetcher: ok.fetcher });
+    expect(ok.seen).toEqual([{
       url: `/api/plugins/opencode-simple-memory/memories/${fixtures.globalId}?scope=global`,
       method: 'DELETE',
-    });
+      directory: '%2Frepo',
+      body: undefined,
+    }]);
 
     const empty = fakeFetcher(() => ({ status: 404, body: '' }));
-    await expect(deleteAgentMemory('global', '/repo', fixtures.globalId, empty.fetcher))
+    await expect(deleteAgentMemory(target, { fetcher: empty.fetcher }))
       .rejects.toThrow('Memory plugin request failed (404)');
   });
 });
