@@ -67,14 +67,6 @@ export interface AgentMemoryDream {
 export const AGENT_MEMORY_TITLE_MAX_LENGTH = 200;
 export const AGENT_MEMORY_BODY_MAX_LENGTH = 16000;
 
-/** Thrown when the memory feature is switched off. */
-export class AgentMemoryDisabledError extends Error {
-  constructor() {
-    super('Agent memory is disabled');
-    this.name = 'AgentMemoryDisabledError';
-  }
-}
-
 type RuntimeFetch = typeof runtimeFetch;
 
 const NO_PROJECT_PATH = 'Project memory needs a resolvable project path';
@@ -186,7 +178,7 @@ const readScope = async (
  */
 export const fetchAgentMemory = async (
   projectPath: string | null,
-  options: { signal?: AbortSignal; fetcher?: RuntimeFetch } = {},
+  options: { fetcher?: RuntimeFetch } = {},
 ): Promise<AgentMemorySnapshot> => {
   const hasProject = typeof projectPath === 'string' && projectPath.trim() !== '';
   const [global, project] = await Promise.allSettled([

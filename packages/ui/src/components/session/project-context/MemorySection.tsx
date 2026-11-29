@@ -348,7 +348,6 @@ export const MemorySection: React.FC<{
   const deleteEntry = useAgentMemoryStore((state) => state.deleteEntry);
   const saveEntry = useAgentMemoryStore((state) => state.saveEntry);
   const load = useAgentMemoryStore((state) => state.load);
-  // The plugin emits no change event, so opening the tab reads its current entries.
   React.useEffect(() => {
     void load(projectPath);
   }, [load, projectPath]);

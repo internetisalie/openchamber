@@ -12,7 +12,6 @@
 import { create } from 'zustand';
 
 import {
-  AgentMemoryDisabledError,
   deleteAgentMemory,
   fetchAgentMemory,
   undoAgentMemoryDream,
@@ -162,14 +161,6 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
       });
     } catch (error) {
       if (requestId !== loadSequence) return;
-      if (error instanceof AgentMemoryDisabledError) {
-        // Switched off is not a failure. Clearing the lists is right here and
-        // only here: with the feature off there is nothing for the user to act
-        // on, and the tab that would show them is gone too. The path is kept so
-        // a later refresh knows which store to re-read.
-        set({ ...EMPTY_STATE, projectPath, disabled: true, loaded: true });
-        return;
-      }
       // Whatever was loaded before stays. Only the error is new.
       set({
         loading: false,
