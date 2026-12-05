@@ -1100,6 +1100,17 @@ export const createSettingsRuntime = (deps) => {
     return { settings: { ...settings, agentScheduleToolEnabled: false }, changed: true };
   };
 
+  const pruneProjectEntries = async (settings) => {
+    if (!Array.isArray(settings.projects)) {
+      return { settings, changed: false };
+    }
+    const projects = await validateProjectEntries(settings.projects);
+    if (projects.length === settings.projects.length) {
+      return { settings, changed: false };
+    }
+    return { settings: { ...settings, projects }, changed: true };
+  };
+
   let hasCleanedOrphanedTempFiles = false;
 
   const readSettingsFromDiskMigrated = async ({ surface = null } = {}) => {
@@ -1117,12 +1128,13 @@ export const createSettingsRuntime = (deps) => {
     const migration7 = await migrateSettingsToDeterministicProjectIds(migration6.settings);
     const migration8 = migrateSettingsRemoveApprovedDirectories(migration7.settings);
     const migration9 = migrateSettingsScheduleToolFromControl(migration8.settings);
-    if (migration1.changed || migration2.changed || migration3.changed || migration4.changed || migration5.changed || migration6.changed || migration7.changed || migration8.changed || migration9.changed) {
-      await writeSettingsToDisk(migration9.settings);
+    const migration10 = await pruneProjectEntries(migration9.settings);
+    if (migration1.changed || migration2.changed || migration3.changed || migration4.changed || migration5.changed || migration6.changed || migration7.changed || migration8.changed || migration9.changed || migration10.changed) {
+      await writeSettingsToDisk(migration10.settings);
     }
     // Migrations run on the base view; a surface asks for its own resolution
     // of the per-surface keys on top of the migrated files.
-    return normalizeSettingsSurface(surface) ? readSettingsFromDisk({ surface }) : migration9.settings;
+    return normalizeSettingsSurface(surface) ? readSettingsFromDisk({ surface }) : migration10.settings;
   };
 
   // For a caller whose change depends on the settings on disk: `resolveChanges`

@@ -669,6 +669,51 @@ describe('settings runtime', () => {
   });
 });
 
+describe('settings runtime: project directory pruning', () => {
+  const seedProjects = async ({ runtime, settingsFilePath, tempRoot }) => {
+    const settings = await runtime.readSettingsFromDiskMigrated();
+    const projects = ['A', 'B', 'C'].map((label) => {
+      const directory = path.join(tempRoot, label);
+      return { id: createProjectIdFromPath(directory), path: directory, label };
+    });
+    await Promise.all(projects.map((project) => fsPromises.mkdir(project.path)));
+    const original = JSON.stringify({ ...settings, projects, activeProjectId: projects[0].id });
+    await fsPromises.writeFile(settingsFilePath, original);
+    return { projects, original };
+  };
+
+  it.each([
+    ['base', undefined],
+    ['web', { surface: 'web' }],
+  ])('removes a deleted project from the %s settings read and disk', async (_kind, options) => {
+    const fixture = await createRuntime();
+    try {
+      const { projects: [a, b, c] } = await seedProjects(fixture);
+      await fsPromises.rmdir(b.path);
+
+      const settings = await fixture.runtime.readSettingsFromDiskMigrated(options);
+      expect(settings.projects).toEqual([a, c]);
+      const stored = JSON.parse(await fsPromises.readFile(fixture.settingsFilePath, 'utf8'));
+      expect(stored.projects).toEqual([a, c]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('keeps existing projects in order without rewriting settings.json', async () => {
+    const fixture = await createRuntime();
+    try {
+      const { projects, original } = await seedProjects(fixture);
+
+      const settings = await fixture.runtime.readSettingsFromDiskMigrated();
+      expect(settings.projects).toEqual(projects);
+      await expect(fsPromises.readFile(fixture.settingsFilePath, 'utf8')).resolves.toBe(original);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
+
 describe('settings runtime: preferences.json split', () => {
   const readJson = async (filePath) => JSON.parse(await fsPromises.readFile(filePath, 'utf8'));
 

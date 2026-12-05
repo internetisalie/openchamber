@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
+import fsPromises from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { registerCommonRequestMiddleware } from '../opencode/core-routes.js';
+import { createProjectDirectoryRuntime } from '../opencode/project-directory-runtime.js';
 import { registerSessionProjectRoutes } from './session-directory.js';
 
 const fixture = (overrides = {}) => {
@@ -38,6 +42,33 @@ describe('session destination project registration', () => {
     const response = await f.adopt('/kept/child').expect(200);
     expect(response.body.project.id).toBe('kept');
     expect(f.projects).toHaveLength(1);
+  });
+
+  it('refuses a deleted session directory without registering a project', async () => {
+    const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-session-directory-'));
+    try {
+      const directory = path.join(await fsPromises.realpath(root), 'destination');
+      const { validateDirectoryPath } = createProjectDirectoryRuntime({
+        fsPromises,
+        path,
+        normalizeDirectoryPath: (value) => value,
+      });
+      const deps = { validateDirectoryPath, resolveSessionDirectory: async () => directory };
+      await fsPromises.mkdir(directory);
+      const accepted = fixture(deps);
+      await accepted.adopt(directory).expect(200);
+      expect(accepted.deps.registerSessionProject).toHaveBeenCalledTimes(1);
+
+      await fsPromises.rmdir(directory);
+      const refused = fixture(deps);
+      const response = await refused.adopt(directory);
+      expect.soft(response.status).toBe(400);
+      expect.soft(response.body).toEqual({ error: 'Directory not found' });
+      expect.soft(refused.deps.registerSessionProject).not.toHaveBeenCalled();
+      expect(refused.projects).toEqual([{ id: 'kept', path: '/kept', label: 'Keep me' }]);
+    } finally {
+      await fsPromises.rm(root, { recursive: true, force: true });
+    }
   });
 
   it('reuses the project that registered a linked worktree\'s repository', async () => {
