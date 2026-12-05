@@ -1,5 +1,9 @@
+dispatch:
+  base: loom/loom-base
+
 profile:
-  project: { name: loom, repository: loom, subPath: "" }
+  project: { name: loom, repository: openchamber, subPath: "" }
+  seats: [implementer, implementer-strong, reader, reviewer]
   repository:
     description: >-
       internetisalie's fork of OpenChamber, the web and desktop UI for an OpenCode server,
@@ -20,3 +24,9 @@ profile:
       unit: { cmd: OPENCHAMBER_TEST_CHROME="$(command -v google-chrome)" bun run test }
     debug: { cmd: none }
     lint: { cmd: bun run --cwd packages/sdk type-check && bun run type-check:ui && bun run type-check:web && bun run --cwd packages/sdk lint && bun run lint:ui && bun run lint:web }
+
+  agents:
+    opencode:
+      implementer:        { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: high }
+      implementer-strong: { model: openai/gpt-6.2-sol, mode: subagent, reasoningEffort: xhigh }
+      reviewer:           { model: openai/gpt-6.2-sol, mode: subagent }
