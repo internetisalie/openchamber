@@ -112,6 +112,12 @@ export const createSettingsRuntime = (deps) => {
   } = deps;
 
   let persistSettingsLock = Promise.resolve();
+  const enqueueSettingsTask = (task) => {
+    const result = persistSettingsLock.then(task);
+    // A failed task rejects its caller without blocking later saves.
+    persistSettingsLock = result.catch(() => {});
+    return result;
+  };
 
   const PREFERENCES_FILE_PATH = preferencesFilePathFor(SETTINGS_FILE_PATH, path);
   // True while preferences.json exists but cannot be read. Profile writes are
@@ -629,8 +635,7 @@ export const createSettingsRuntime = (deps) => {
   // seed preferences.json. settings.json keeps a copy of the profile's base
   // values on every write too, so an older build (which reads only that file)
   // still finds everything where it used to be.
-  const readSettingsFromDisk = async ({ surface = null } = {}) => {
-    const instance = await readInstanceSettingsFromDisk();
+  const readSettingsWithPreferences = async (instance, { surface = null } = {}) => {
     const preferences = await readPreferenceFields();
     if (preferences.status === 'failed') {
       preferencesUnavailable = true;
@@ -648,6 +653,8 @@ export const createSettingsRuntime = (deps) => {
     }
     return { ...instance, ...flattenPreferences(preferences.fields, normalizeSettingsSurface(surface)) };
   };
+
+  const readSettingsFromDisk = async (options) => readSettingsWithPreferences(await readInstanceSettingsFromDisk(), options);
 
   // Strict variant for callers that REGENERATE persisted identity when a key is
   // absent (relay signing/encryption keys). The lenient reader above maps every
@@ -1100,6 +1107,35 @@ export const createSettingsRuntime = (deps) => {
     return { settings: { ...settings, agentScheduleToolEnabled: false }, changed: true };
   };
 
+  const resolveActiveProject = (settings) => {
+    const projects = Array.isArray(settings.projects) ? settings.projects : [];
+    if (projects.length === 0) {
+      if (!settings.activeProjectId) return settings;
+      console.info(`[persistSettings] No projects found, clearing activeProjectId ${settings.activeProjectId}`);
+      return { ...settings, activeProjectId: undefined };
+    }
+    const activeId = typeof settings.activeProjectId === 'string' ? settings.activeProjectId : '';
+    if (projects.some((project) => project.id === activeId)) return settings;
+    console.info(`[persistSettings] Active project ID ${activeId} not found, switching to ${projects[0].id}`);
+    return { ...settings, activeProjectId: projects[0].id };
+  };
+
+  const findPrunedProjects = async (projects) => {
+    if (!Array.isArray(projects)) return null;
+    const remaining = await validateProjectEntries(projects);
+    return remaining.length < projects.length ? remaining : null;
+  };
+
+  const persistPrunedProjects = (options) => enqueueSettingsTask(async () => {
+    const current = await readSettingsFromDiskStrict();
+    const projects = await findPrunedProjects(current.projects);
+    if (!projects) return readSettingsWithPreferences(current, options);
+
+    const next = resolveActiveProject({ ...current, projects });
+    await writeJsonFileAtomic(SETTINGS_FILE_PATH, JSON.stringify(next, null, 2));
+    return readSettingsWithPreferences(next, options);
+  });
+
   let hasCleanedOrphanedTempFiles = false;
 
   const readSettingsFromDiskMigrated = async ({ surface = null } = {}) => {
@@ -1120,145 +1156,115 @@ export const createSettingsRuntime = (deps) => {
     if (migration1.changed || migration2.changed || migration3.changed || migration4.changed || migration5.changed || migration6.changed || migration7.changed || migration8.changed || migration9.changed) {
       await writeSettingsToDisk(migration9.settings);
     }
+    if (await findPrunedProjects(migration9.settings.projects)) {
+      return persistPrunedProjects({ surface });
+    }
     // Migrations run on the base view; a surface asks for its own resolution
     // of the per-surface keys on top of the migrated files.
     return normalizeSettingsSurface(surface) ? readSettingsFromDisk({ surface }) : migration9.settings;
   };
 
-  // For a caller whose change depends on the settings on disk: `resolveChanges`
-  // runs inside the queue, so no other save lands between that read and this write.
+  const sanitizePersistedChanges = (changes) => {
+    // Log field names only. Settings values can carry credentials and must never reach the log file.
+    console.info('[persistSettings] Updating fields:', Object.keys(changes || {}).join(', ') || '(none)');
+    const sanitized = sanitizeSettingsUpdate(changes);
+    // Device state belongs to the client install. Ignore device keys sent to the server.
+    for (const key of Object.keys(sanitized)) {
+      if (isDeviceSettingsKey(key)) {
+        delete sanitized[key];
+      } else if (preferencesUnavailable && isProfileSettingsKey(key)) {
+        console.warn(`[persistSettings] Dropping ${key}: preferences file is unreadable`);
+        delete sanitized[key];
+      }
+    }
+    return sanitized;
+  };
+
+  const prepareSettingsUpdate = async (current, changes) => {
+    const merged = mergePersistedSettings(current, changes);
+    const normalized = normalizeSettingsPaths(merged);
+    const deterministic = await migrateSettingsToDeterministicProjectIds(normalized.settings);
+    let { settings } = migrateSettingsRemoveApprovedDirectories(deterministic.settings);
+    // Project validation hits the filesystem for every entry. Run it only for saves that update the projects list.
+    if (Object.hasOwn(changes, 'projects') && Array.isArray(settings.projects)) {
+      settings = { ...settings, projects: await validateProjectEntries(settings.projects) };
+    }
+    return resolveActiveProject(settings);
+  };
+
+  const updateManagedTunnelSettings = async (next, changes) => {
+    if (Object.hasOwn(changes, 'managedRemoteTunnelPresets')) {
+      await syncManagedRemoteTunnelConfigWithPresets(next.managedRemoteTunnelPresets);
+    }
+    if (!Object.hasOwn(changes, 'managedRemoteTunnelPresetTokens') || !changes.managedRemoteTunnelPresetTokens) return;
+    const presetsById = new Map((next.managedRemoteTunnelPresets || []).map((entry) => [entry.id, entry]));
+    for (const [presetId, token] of Object.entries(changes.managedRemoteTunnelPresetTokens)) {
+      const preset = presetsById.get(presetId);
+      if (!preset || typeof token !== 'string' || token.trim().length === 0) continue;
+      await upsertManagedRemoteTunnelToken({ id: preset.id, name: preset.name, hostname: preset.hostname, token: token.trim() });
+    }
+  };
+
+  const notifySettingsChanges = (current, next, changedKeys) => {
+    // The search index starts or stops in the background; the save does not wait for it.
+    if (changedKeys.includes('messageSearchEnabled')) {
+      onMessageSearchEnabledChanged(isMessageSearchEnabled(next));
+    }
+    if (changedKeys.includes('messageSearchReasoningEnabled')) {
+      onMessageSearchReasoningChanged(next.messageSearchReasoningEnabled === true);
+    }
+    if (changedKeys.includes('permissionDefaultMode') && next.permissionDefaultMode !== current.permissionDefaultMode) {
+      onPermissionDefaultModeChanged(next.permissionDefaultMode);
+    }
+    if (changedKeys.includes('lastDirectory') && next.lastDirectory !== current.lastDirectory) {
+      onLastDirectoryChanged(next.lastDirectory);
+    }
+  };
+
+  const refreshManagedPluginSettings = async (next) => {
+    try {
+      await onManagedPluginSettingsChanged(next);
+    } catch (error) {
+      console.warn('Failed to refresh the managed OpenCode config:', error?.message ?? error);
+    }
+  };
+
+  // `resolveChanges` runs after the queued disk read and before the write.
   const persistResolvedSettings = async (resolveChanges, { surface = null } = {}) => {
-    const result = persistSettingsLock.then(async () => {
+    const { next, changedKeys } = await enqueueSettingsTask(async () => {
       const current = await readSettingsFromDisk({ surface });
-      const changes = resolveChanges(current);
-      // Log field names only — changes can carry credentials (UI password,
-      // client tokens, tunnel tokens) that must never reach the log file.
-      console.log('[persistSettings] Updating fields:', Object.keys(changes || {}).join(', ') || '(none)');
-      const sanitized = sanitizeSettingsUpdate(changes);
-      for (const key of Object.keys(sanitized)) {
-        // Device state belongs to the install in front of the user, never to
-        // the instance; a client that still sends it is simply ignored.
-        if (isDeviceSettingsKey(key)) {
-          delete sanitized[key];
-        } else if (preferencesUnavailable && isProfileSettingsKey(key)) {
-          console.warn(`[persistSettings] Dropping ${key}: preferences file is unreadable`);
-          delete sanitized[key];
-        }
-      }
-      let next = mergePersistedSettings(current, sanitized);
-
-      const normalizedState = normalizeSettingsPaths(next);
-      if (normalizedState.changed) {
-        next = normalizedState.settings;
-      }
-
-      const deterministicProjectIdMigration = await migrateSettingsToDeterministicProjectIds(next);
-      if (deterministicProjectIdMigration.changed) {
-        next = deterministicProjectIdMigration.settings;
-      }
-
-      const approvedDirectoriesMigration = migrateSettingsRemoveApprovedDirectories(next);
-      if (approvedDirectoriesMigration.changed) {
-        next = approvedDirectoriesMigration.settings;
-      }
-
-      // Validating project paths hits the filesystem for every entry, so only
-      // do it when the incoming update actually touches the projects list —
-      // not on every theme/window-state/etc. save.
-      if (Object.prototype.hasOwnProperty.call(sanitized, 'projects') && Array.isArray(next.projects)) {
-        const validated = await validateProjectEntries(next.projects);
-        next = { ...next, projects: validated };
-      }
-
-      if (Array.isArray(next.projects) && next.projects.length > 0) {
-        const activeId = typeof next.activeProjectId === 'string' ? next.activeProjectId : '';
-        const active = next.projects.find((project) => project.id === activeId) || null;
-        if (!active) {
-          console.log(`[persistSettings] Active project ID ${activeId} not found, switching to ${next.projects[0].id}`);
-          next = { ...next, activeProjectId: next.projects[0].id };
-        }
-      } else if (next.activeProjectId) {
-        console.log(`[persistSettings] No projects found, clearing activeProjectId ${next.activeProjectId}`);
-        next = { ...next, activeProjectId: undefined };
-      }
-
-      if (Object.prototype.hasOwnProperty.call(sanitized, 'managedRemoteTunnelPresets')) {
-        await syncManagedRemoteTunnelConfigWithPresets(next.managedRemoteTunnelPresets);
-      }
-
-      if (Object.prototype.hasOwnProperty.call(sanitized, 'managedRemoteTunnelPresetTokens') && sanitized.managedRemoteTunnelPresetTokens) {
-        const presetsById = new Map((next.managedRemoteTunnelPresets || []).map((entry) => [entry.id, entry]));
-        const updates = Object.entries(sanitized.managedRemoteTunnelPresetTokens)
-          .map(([presetId, token]) => {
-            const preset = presetsById.get(presetId);
-            if (!preset || typeof token !== 'string' || token.trim().length === 0) {
-              return null;
-            }
-            return {
-              id: preset.id,
-              name: preset.name,
-              hostname: preset.hostname,
-              token: token.trim(),
-            };
-          })
-          .filter(Boolean);
-
-        for (const update of updates) {
-          await upsertManagedRemoteTunnelToken(update);
-        }
-      }
-
-      const changedKeys = Object.keys(sanitized);
+      const changes = sanitizePersistedChanges(resolveChanges(current));
+      const next = await prepareSettingsUpdate(current, changes);
+      await updateManagedTunnelSettings(next, changes);
+      const changedKeys = Object.keys(changes);
       await writeSettingsToDisk(next, { surface, changedKeys });
-      // OpenChamber's own OpenCode plugins live in a config file OpenCode
-      // watches, so flipping one of these switches takes effect in the running
-      // process instead of waiting for a restart.
-      if (changedKeys.some((key) => MANAGED_PLUGIN_SETTINGS_KEYS.has(key))) {
-        await Promise.resolve(onManagedPluginSettingsChanged(next)).catch((error) => {
-          console.warn('Failed to refresh the managed OpenCode config:', error?.message ?? error);
-        });
-      }
-      // The search index starts or stops in the background; the save does not wait for it.
-      if (changedKeys.includes('messageSearchEnabled')) {
-        onMessageSearchEnabledChanged(isMessageSearchEnabled(next));
-      }
-      if (changedKeys.includes('messageSearchReasoningEnabled')) {
-        onMessageSearchReasoningChanged(next.messageSearchReasoningEnabled === true);
-      }
-      if (changedKeys.includes('permissionDefaultMode') && next.permissionDefaultMode !== current.permissionDefaultMode) {
-        onPermissionDefaultModeChanged(next.permissionDefaultMode);
-      }
-      if (changedKeys.includes('lastDirectory') && next.lastDirectory !== current.lastDirectory) {
-        onLastDirectoryChanged(next.lastDirectory);
-      }
-      return formatSettingsResponse(next);
+      notifySettingsChanges(current, next, changedKeys);
+      return { next, changedKeys };
     });
-    // A failed write (a full disk) rejects only its own caller; the next
-    // save still runs instead of replaying that error until a restart.
-    persistSettingsLock = result.catch(() => {});
-    return result;
+    // OpenCode watches the managed plugin config and applies changes without a restart.
+    // Await the managed config refresh after releasing the settings queue.
+    if (changedKeys.some((key) => MANAGED_PLUGIN_SETTINGS_KEYS.has(key))) {
+      await refreshManagedPluginSettings(next);
+    }
+    return formatSettingsResponse(next);
   };
 
   const persistSettings = (changes, options) => persistResolvedSettings(() => changes, options);
 
   // A background session may discover a project while another window saves
   // settings. Resolve the append inside the settings queue, without activation.
-  const registerSessionProject = (resolveProject) => {
-    const result = persistSettingsLock.then(async () => {
-      const current = await readSettingsFromDiskStrict();
-      if (Array.isArray(current) || (current.projects !== undefined && !Array.isArray(current.projects))) {
-        throw new Error('Project registry is malformed');
-      }
-      const projects = sanitizeProjects(current.projects) || [];
-      const project = await resolveProject(projects);
-      if (!projects.some((entry) => entry.id === project.id)) {
-        await writeJsonFileAtomic(SETTINGS_FILE_PATH, JSON.stringify({ ...current, projects: [...(current.projects || []), project] }, null, 2));
-      }
-      return project;
-    });
-    persistSettingsLock = result.catch(() => {});
-    return result;
-  };
+  const registerSessionProject = (resolveProject) => enqueueSettingsTask(async () => {
+    const current = await readSettingsFromDiskStrict();
+    if (Array.isArray(current) || (current.projects !== undefined && !Array.isArray(current.projects))) {
+      throw new Error('Project registry is malformed');
+    }
+    const projects = sanitizeProjects(current.projects) || [];
+    const project = await resolveProject(projects);
+    if (!projects.some((entry) => entry.id === project.id)) {
+      await writeJsonFileAtomic(SETTINGS_FILE_PATH, JSON.stringify({ ...current, projects: [...(current.projects || []), project] }, null, 2));
+    }
+    return project;
+  });
 
   return {
     readSettingsFromDisk,
