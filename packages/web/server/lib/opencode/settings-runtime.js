@@ -1110,12 +1110,14 @@ export const createSettingsRuntime = (deps) => {
   const resolveActiveProject = (settings) => {
     const projects = Array.isArray(settings.projects) ? settings.projects : [];
     if (projects.length === 0) {
-      return settings.activeProjectId ? { ...settings, activeProjectId: undefined } : settings;
+      if (!settings.activeProjectId) return settings;
+      console.info(`[persistSettings] No projects found, clearing activeProjectId ${settings.activeProjectId}`);
+      return { ...settings, activeProjectId: undefined };
     }
     const activeId = typeof settings.activeProjectId === 'string' ? settings.activeProjectId : '';
-    return projects.some((project) => project.id === activeId)
-      ? settings
-      : { ...settings, activeProjectId: projects[0].id };
+    if (projects.some((project) => project.id === activeId)) return settings;
+    console.info(`[persistSettings] Active project ID ${activeId} not found, switching to ${projects[0].id}`);
+    return { ...settings, activeProjectId: projects[0].id };
   };
 
   const findPrunedProjects = async (projects) => {
@@ -1163,7 +1165,10 @@ export const createSettingsRuntime = (deps) => {
   };
 
   const sanitizePersistedChanges = (changes) => {
+    // Log field names only. Settings values can carry credentials and must never reach the log file.
+    console.info('[persistSettings] Updating fields:', Object.keys(changes || {}).join(', ') || '(none)');
     const sanitized = sanitizeSettingsUpdate(changes);
+    // Device state belongs to the client install. Ignore device keys sent to the server.
     for (const key of Object.keys(sanitized)) {
       if (isDeviceSettingsKey(key)) {
         delete sanitized[key];
@@ -1180,6 +1185,7 @@ export const createSettingsRuntime = (deps) => {
     const normalized = normalizeSettingsPaths(merged);
     const deterministic = await migrateSettingsToDeterministicProjectIds(normalized.settings);
     let { settings } = migrateSettingsRemoveApprovedDirectories(deterministic.settings);
+    // Project validation hits the filesystem for every entry. Run it only for saves that update the projects list.
     if (Object.hasOwn(changes, 'projects') && Array.isArray(settings.projects)) {
       settings = { ...settings, projects: await validateProjectEntries(settings.projects) };
     }
@@ -1200,6 +1206,7 @@ export const createSettingsRuntime = (deps) => {
   };
 
   const notifySettingsChanges = (current, next, changedKeys) => {
+    // The search index starts or stops in the background; the save does not wait for it.
     if (changedKeys.includes('messageSearchEnabled')) {
       onMessageSearchEnabledChanged(isMessageSearchEnabled(next));
     }
@@ -1234,6 +1241,7 @@ export const createSettingsRuntime = (deps) => {
       notifySettingsChanges(current, next, changedKeys);
       return { next, changedKeys };
     });
+    // OpenCode watches the managed plugin config and applies changes without a restart.
     // The managed config refresh can read settings and queue a prune.
     if (changedKeys.some((key) => MANAGED_PLUGIN_SETTINGS_KEYS.has(key))) {
       await refreshManagedPluginSettings(next);
