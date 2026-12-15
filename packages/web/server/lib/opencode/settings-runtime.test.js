@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
+import { readFileSync, statSync } from 'node:fs';
 import fsPromises from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { nextTick } from 'node:process';
 import { createProjectIdFromPath, projectConfigFileStemOf } from '../projects/project-id.js';
+import { createManagedConfigRuntime } from './managed-config-file.js';
 import { createSettingsRuntime } from './settings-runtime.js';
 
 const createRuntime = async ({
@@ -682,6 +685,124 @@ describe('settings runtime: project directory pruning', () => {
     return { projects, original };
   };
 
+  const pauseSettingsCommit = () => {
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const committed = Promise.withResolvers();
+    let armed = false;
+    let paused = false;
+    const commitFirst = async (from, to) => {
+      paused = true;
+      started.resolve();
+      await resume.promise;
+      try { await fsPromises.rename(from, to); } finally { committed.resolve(); }
+    };
+    return {
+      arm: () => { armed = true; },
+      started: started.promise,
+      resume: resume.resolve,
+      fs: {
+        ...fsPromises,
+        readFile: async (file, encoding) => readFileSync(file, encoding),
+        stat: async (file) => statSync(file),
+        rename: async (from, to) => {
+          if (!armed || path.basename(to) !== 'settings.json') return fsPromises.rename(from, to);
+          if (!paused) return commitFirst(from, to);
+          await committed.promise;
+          return fsPromises.rename(from, to);
+        },
+      },
+    };
+  };
+
+  const pruningWrites = [
+    {
+      name: 'session-project registration',
+      save: (runtime, added) => runtime.registerSessionProject(() => added),
+      savedKeys: {},
+      includesAdded: true,
+    },
+    {
+      name: 'persistSettings',
+      save: (runtime) => runtime.persistSettings({ desktopKeepAwakeEnabled: true, fontSize: 130 }),
+      savedKeys: { desktopKeepAwakeEnabled: true, fontSize: 130 },
+      includesAdded: false,
+    },
+  ];
+
+  it.each(pruningWrites)('an overlapping $name survives pruning', async ({ save, savedKeys, includesAdded }) => {
+    const commit = pauseSettingsCommit();
+    const fixture = await createRuntime({ fs: commit.fs, mergePersistedSettings: (current, changes) => ({ ...current, ...changes }) });
+    const { runtime, settingsFilePath, tempRoot, cleanup } = fixture;
+    try {
+      const { projects: [a, b, c], original } = await seedProjects(fixture);
+      await runtime.readSettingsFromDiskMigrated();
+      await fsPromises.rmdir(b.path);
+      const directory = path.join(tempRoot, 'Added');
+      await fsPromises.mkdir(directory);
+      const added = { id: createProjectIdFromPath(directory), path: directory, label: 'Added' };
+      commit.arm();
+      const savePromise = save(runtime, added);
+      await commit.started;
+      const readPromise = runtime.readSettingsFromDiskMigrated();
+      // Reads and stats settle without I/O; drain their promise jobs while the first rename is paused.
+      await new Promise((resolve) => { nextTick(resolve); });
+      commit.resume();
+      const [, read] = await Promise.all([savePromise, readPromise]);
+      const expected = { ...JSON.parse(original), ...savedKeys, projects: includesAdded ? [a, c, added] : [a, c] };
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'))).toEqual(expected);
+      expect(read).toEqual(expected);
+    } finally {
+      commit.resume();
+      await cleanup();
+    }
+  });
+
+  it('lets a managed-config refresh prune projects during a settings save', async () => {
+    let managedConfig;
+    const fixture = await createRuntime({
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+      onManagedPluginSettingsChanged: () => managedConfig.refreshManagedConfigFile(),
+    });
+    const { runtime, tempRoot, cleanup } = fixture;
+    try {
+      managedConfig = createManagedConfigRuntime({
+        fsPromises,
+        path,
+        instanceDir: tempRoot,
+        env: {},
+        readSettings: runtime.readSettingsFromDiskMigrated,
+      });
+      const { projects: [a, b, c] } = await seedProjects(fixture);
+      await fsPromises.rmdir(a.path);
+      await runtime.persistSettings({ agentWebToolEnabled: false });
+      const stored = await runtime.readSettingsFromDiskStrict();
+      expect({ projects: stored.projects, activeProjectId: stored.activeProjectId, agentWebToolEnabled: stored.agentWebToolEnabled })
+        .toEqual({ projects: [b, c], activeProjectId: b.id, agentWebToolEnabled: false });
+      await fsPromises.access(managedConfig.filePath);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each([
+    { removedCount: 1 },
+    { removedCount: 3 },
+  ])('repairs the active project when pruning $removedCount entries', async ({ removedCount }) => {
+    const fixture = await createRuntime();
+    const { runtime, cleanup } = fixture;
+    try {
+      const { projects, original } = await seedProjects(fixture);
+      await Promise.all(projects.slice(0, removedCount).map((project) => fsPromises.rmdir(project.path)));
+      const remaining = projects.slice(removedCount);
+      const expected = { ...JSON.parse(original), projects: remaining, activeProjectId: remaining[0]?.id };
+      expect(await runtime.readSettingsFromDiskMigrated({ surface: 'web' })).toEqual(expected);
+      expect(await runtime.readSettingsFromDiskStrict()).toStrictEqual(JSON.parse(JSON.stringify(expected)));
+    } finally {
+      await cleanup();
+    }
+  });
+
   it.each([
     ['base', undefined],
     ['web', { surface: 'web' }],
@@ -710,6 +831,29 @@ describe('settings runtime: project directory pruning', () => {
       await expect(fsPromises.readFile(fixture.settingsFilePath, 'utf8')).resolves.toBe(original);
     } finally {
       await fixture.cleanup();
+    }
+  });
+
+  it('returns a clean project list while the settings queue is busy', async () => {
+    const commit = pauseSettingsCommit();
+    const fixture = await createRuntime({ fs: commit.fs });
+    const { runtime, tempRoot, cleanup } = fixture;
+    try {
+      const { original } = await seedProjects(fixture);
+      await runtime.readSettingsFromDiskMigrated();
+      commit.arm();
+      const save = runtime.registerSessionProject(() => ({ id: createProjectIdFromPath(tempRoot), path: tempRoot }));
+      await commit.started;
+      let snapshot;
+      const read = runtime.readSettingsFromDiskMigrated().then((settings) => { snapshot = settings; });
+      await new Promise((resolve) => { nextTick(resolve); });
+      const beforeCommit = snapshot;
+      commit.resume();
+      await Promise.all([save, read]);
+      expect(beforeCommit).toEqual(JSON.parse(original));
+    } finally {
+      commit.resume();
+      await cleanup();
     }
   });
 });
