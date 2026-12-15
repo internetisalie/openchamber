@@ -1242,7 +1242,7 @@ export const createSettingsRuntime = (deps) => {
       return { next, changedKeys };
     });
     // OpenCode watches the managed plugin config and applies changes without a restart.
-    // The managed config refresh can read settings and queue a prune.
+    // Await the managed config refresh after releasing the settings queue.
     if (changedKeys.some((key) => MANAGED_PLUGIN_SETTINGS_KEYS.has(key))) {
       await refreshManagedPluginSettings(next);
     }
