@@ -65,9 +65,9 @@
                     hash =
                       {
                         "v2.6.4-internetisalie.1" = {
-                          x86_64-linux = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-                          aarch64-linux = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-                          aarch64-darwin = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+                          x86_64-linux = "sha256-YRuYF6pCT6La1veWuWzu7wLrNa7K0Jt2T9AVKcmHVsQ=";
+                          aarch64-linux = "sha256-5wyWdPy8y3yKF1pokifmnuDgtgBQaGj7iGbEegedlH8=";
+                          aarch64-darwin = "sha256-9Yvrh3eG5U+9/PQwwFBrIsHJ6U3fFQLpZc6eMTmZY0k=";
                         };
                       }.${opencodeTag}.${system}
                       or (builtins.fromJSON (builtins.readFile "${opencode}/nix/hashes.json")).nodeModules.${system};
