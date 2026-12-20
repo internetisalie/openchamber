@@ -12,6 +12,7 @@
 // this file) use the same code paths so a value reads back the same on every
 // surface.
 
+import { isRecord as isObjectRecord } from '../shared/guards.js';
 import crypto from 'node:crypto';
 
 const ACTION_NAME_MAX_LENGTH = 80;
@@ -24,11 +25,17 @@ const SETUP_COMMANDS_MAX = 50;
 const ACTION_PLATFORMS = new Set(['macos', 'linux', 'windows']);
 const SETUP_WORKTREE_MODES = new Set(['append', 'replace']);
 
-const isObjectRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-
 const clamp = (value, maxLength) => (value.length > maxLength ? value.slice(0, maxLength) : value);
 
 const trimmedString = (value) => (typeof value === 'string' ? value.trim() : '');
+
+/**
+ * The command that creates a project's worktrees in place of the built-in
+ * `git worktree add`: one trimmed string, `''` when the project uses the
+ * built-in creation. Personal only: it names a tool installed on this
+ * machine, which a teammate who pulls the shared file may not have.
+ */
+const sanitizeCreateWorktreeCommand = (value) => clamp(trimmedString(value), SETUP_COMMAND_MAX_LENGTH);
 
 /** Setup commands: non-empty trimmed strings, capped in count and length. */
 export const sanitizeSetupCommands = (value) => {
@@ -133,6 +140,8 @@ export const projectSetupViewOf = (raw) => {
     setupWorktree: sanitizeSetupCommands(document['setup-worktree']),
     setupWorktreeWait: typeof document['setup-worktree-wait'] === 'boolean' ? document['setup-worktree-wait'] : null,
     setupWorktreeMode: SETUP_WORKTREE_MODES.has(document.setupWorktreeMode) ? document.setupWorktreeMode : 'append',
+    teardownWorktree: sanitizeSetupCommands(document.teardownWorktree),
+    createWorktreeCommand: sanitizeCreateWorktreeCommand(document.createWorktreeCommand),
     projectActions,
     projectActionsPrimaryId: primaryRaw && projectActions.some((action) => action.id === primaryRaw) ? primaryRaw : null,
     draftStarters: sanitizeDraftStarters(document.draftStarters),
@@ -167,6 +176,14 @@ export const projectSetupPatchToStored = (patch) => {
   if ('setupWorktreeWait' in patch) {
     if (typeof patch.setupWorktreeWait !== 'boolean') throw new Error('setupWorktreeWait must be a boolean');
     stored['setup-worktree-wait'] = patch.setupWorktreeWait;
+  }
+  if ('teardownWorktree' in patch) {
+    if (!Array.isArray(patch.teardownWorktree)) throw new Error('teardownWorktree must be an array of commands');
+    stored.teardownWorktree = sanitizeSetupCommands(patch.teardownWorktree);
+  }
+  if ('createWorktreeCommand' in patch) {
+    if (typeof patch.createWorktreeCommand !== 'string') throw new Error('createWorktreeCommand must be a string');
+    stored.createWorktreeCommand = sanitizeCreateWorktreeCommand(patch.createWorktreeCommand) || undefined;
   }
   if ('projectActions' in patch) {
     if (!Array.isArray(patch.projectActions)) throw new Error('projectActions must be an array');
@@ -208,6 +225,26 @@ export const SHARED_CONFIG_RELATIVE_PATH = '.openchamber/project.json';
 /** Where repository plans live unless the shared file's `plansDir` says otherwise. */
 export const DEFAULT_PLANS_DIR = '.openchamber/plans';
 const SHARED_CONFIG_VERSION = 1;
+/**
+ * The keys of the shared file the setup writer owns. Every other key
+ * (`magicPrompts`, keys from newer builds) belongs to another writer and goes
+ * back out exactly as it was read.
+ */
+export const SHARED_SETUP_KEYS = Object.freeze(['version', 'setupWorktree', 'setupWorktreeWait', 'teardownWorktree', 'projectActions', 'draftStarters', 'plansDir']);
+const SHARED_SETUP_KEY_SET = new Set(SHARED_SETUP_KEYS);
+
+/** The keys of a shared document the setup writer does not own, in file order. */
+const foreignSharedEntriesOf = (document) => (
+  isObjectRecord(document) ? Object.entries(document).filter(([key]) => !SHARED_SETUP_KEY_SET.has(key)) : []
+);
+
+/**
+ * Set an own property, including `__proto__`, which plain assignment would
+ * turn into a prototype change and JSON.stringify would then drop.
+ */
+export const defineOwnEntry = (target, key, value) => {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+};
 
 /**
  * A `plansDir` is a relative path inside the repo: no absolute paths, no
@@ -226,6 +263,7 @@ export const normalizePlansDir = (value) => {
 const EMPTY_SHARED = Object.freeze({
   setupWorktree: [],
   setupWorktreeWait: null,
+  teardownWorktree: [],
   projectActions: [],
   draftStarters: [],
   plansDir: null,
@@ -246,20 +284,27 @@ export const parseSharedProjectConfig = (raw) => {
   }
   if (!isObjectRecord(parsed)) return { status: 'invalid', reason: 'not an object' };
   if (parsed.version !== SHARED_CONFIG_VERSION) return { status: 'invalid', reason: `unsupported version ${JSON.stringify(parsed.version)}` };
-  if ('setupWorktree' in parsed && !Array.isArray(parsed.setupWorktree)) return { status: 'invalid', reason: 'setupWorktree must be an array' };
-  if ('setupWorktreeWait' in parsed && typeof parsed.setupWorktreeWait !== 'boolean') return { status: 'invalid', reason: 'setupWorktreeWait must be a boolean' };
-  if ('projectActions' in parsed && !Array.isArray(parsed.projectActions)) return { status: 'invalid', reason: 'projectActions must be an array' };
-  if ('draftStarters' in parsed && !Array.isArray(parsed.draftStarters)) return { status: 'invalid', reason: 'draftStarters must be an array' };
+  // From here on the file is a version-1 document: an invalid result still
+  // carries it, so a setup write that repairs a wrongly shaped setup key keeps
+  // every key it does not own (Magic Prompts, keys from newer builds).
+  const invalid = (reason) => ({ status: 'invalid', reason, document: parsed });
+  if ('setupWorktree' in parsed && !Array.isArray(parsed.setupWorktree)) return invalid('setupWorktree must be an array');
+  if ('setupWorktreeWait' in parsed && typeof parsed.setupWorktreeWait !== 'boolean') return invalid('setupWorktreeWait must be a boolean');
+  if ('teardownWorktree' in parsed && !Array.isArray(parsed.teardownWorktree)) return invalid('teardownWorktree must be an array');
+  if ('projectActions' in parsed && !Array.isArray(parsed.projectActions)) return invalid('projectActions must be an array');
+  if ('draftStarters' in parsed && !Array.isArray(parsed.draftStarters)) return invalid('draftStarters must be an array');
   let plansDir = null;
   if ('plansDir' in parsed && parsed.plansDir !== null) {
     plansDir = normalizePlansDir(parsed.plansDir);
-    if (!plansDir) return { status: 'invalid', reason: 'plansDir must be a relative path inside the repository' };
+    if (!plansDir) return invalid('plansDir must be a relative path inside the repository');
   }
   return {
     status: 'ok',
+    document: parsed,
     config: {
       setupWorktree: sanitizeSetupCommands(parsed.setupWorktree),
       setupWorktreeWait: typeof parsed.setupWorktreeWait === 'boolean' ? parsed.setupWorktreeWait : null,
+      teardownWorktree: sanitizeSetupCommands(parsed.teardownWorktree),
       projectActions: sanitizeProjectActions(parsed.projectActions),
       draftStarters: sanitizeDraftStarters(parsed.draftStarters),
       plansDir,
@@ -270,13 +315,14 @@ export const parseSharedProjectConfig = (raw) => {
 const withSource = (entries, source) => entries.map((entry) => ({ ...entry, source }));
 
 /**
- * What a trust answer covers: the shared setup commands and the shared
- * actions' commands, in a canonical order, hashed. A pull that changes any
- * of them changes the hash, so the prompt returns for the new commands.
+ * What a trust answer covers: the shared setup and teardown commands and the
+ * shared actions' commands, in a canonical order, hashed. A pull that changes
+ * any of them changes the hash, so the prompt returns for the new commands.
  * `null` when the shared config has nothing that executes.
  */
 export const sharedTrustHashOf = (shared) => {
   const commands = shared.setupWorktree;
+  const teardown = shared.teardownWorktree;
   const actions = shared.projectActions
     .map((action) => {
       const executable = { id: action.id, command: action.command };
@@ -284,8 +330,13 @@ export const sharedTrustHashOf = (shared) => {
       return executable;
     })
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-  if (commands.length === 0 && actions.length === 0) return null;
-  const digest = crypto.createHash('sha256').update(JSON.stringify({ setupWorktree: commands, projectActions: actions })).digest('hex');
+  if (commands.length === 0 && teardown.length === 0 && actions.length === 0) return null;
+  // Teardown enters the hash only when there is some, so answers recorded
+  // before teardown commands existed still match.
+  const executable = teardown.length > 0
+    ? { setupWorktree: commands, projectActions: actions, teardownWorktree: teardown }
+    : { setupWorktree: commands, projectActions: actions };
+  const digest = crypto.createHash('sha256').update(JSON.stringify(executable)).digest('hex');
   return `sha256:${digest}`;
 };
 
@@ -294,6 +345,8 @@ export const sharedTrustHashOf = (shared) => {
  * - setup commands: shared first, then personal; personal `setupWorktreeMode`
  *   `replace` uses only the personal list;
  * - wait flag: personal when the personal file sets it, else shared, else off;
+ * - teardown commands: shared first, then personal; `setupWorktreeMode` does
+ *   not apply to them;
  * - actions: union by id, a personal action replaces the shared one with the
  *   same id, hidden shared ids are dropped, primary is personal only;
  * - draft starters: union by `type:name`, shared first.
@@ -319,6 +372,7 @@ export const mergeProjectSetup = (personal, sharedRead) => {
     setupWorktreeWait: personal.setupWorktreeWait !== null
       ? personal.setupWorktreeWait
       : shared.setupWorktreeWait === true,
+    teardownWorktree: [...shared.teardownWorktree, ...personal.teardownWorktree],
     projectActions: [...withSource(sharedActions, 'shared'), ...withSource(personal.projectActions, 'personal')],
     projectActionsPrimaryId: personal.projectActionsPrimaryId,
     draftStarters: [...withSource(shared.draftStarters, 'shared'), ...withSource(personalStarters, 'personal')],
@@ -340,29 +394,37 @@ const withoutEmptyIcon = (action) => {
   return rest;
 };
 
-/** True when the shared config carries nothing: the file should not exist. */
-export const isSharedProjectConfigEmpty = (config) => (
+/**
+ * True when the shared file should not exist: the setup carries nothing and
+ * the document has no key another writer owns.
+ */
+export const isSharedProjectConfigEmpty = (config, document = {}) => (
   config.setupWorktree.length === 0
   && config.setupWorktreeWait === null
+  && config.teardownWorktree.length === 0
   && config.projectActions.length === 0
   && config.draftStarters.length === 0
   && config.plansDir === null
+  && foreignSharedEntriesOf(document).length === 0
 );
 
 /**
- * The bytes of a shared file: version first, then only the keys that carry
- * something, in a fixed order, pretty-printed — the file is committed and
- * reviewed, so its diffs must stay readable. Actions lose their `source`
- * mark and keep only the fields the user set.
+ * The bytes of a shared file: version first, then only the setup keys that
+ * carry something, in a fixed order, pretty-printed (the file is committed
+ * and reviewed, so its diffs must stay readable), then every key of
+ * `document` the setup writer does not own, unchanged and in file order.
+ * Actions lose their `source` mark and keep only the fields the user set.
  */
-export const serializeSharedProjectConfig = (config) => {
-  const document = { version: SHARED_CONFIG_VERSION };
-  if (config.setupWorktree.length > 0) document.setupWorktree = config.setupWorktree;
-  if (config.setupWorktreeWait !== null) document.setupWorktreeWait = config.setupWorktreeWait;
-  if (config.projectActions.length > 0) document.projectActions = sanitizeProjectActions(config.projectActions).map(withoutEmptyIcon);
-  if (config.draftStarters.length > 0) document.draftStarters = config.draftStarters;
-  if (config.plansDir !== null) document.plansDir = config.plansDir;
-  return `${JSON.stringify(document, null, 2)}\n`;
+export const serializeSharedProjectConfig = (config, document = {}) => {
+  const output = { version: SHARED_CONFIG_VERSION };
+  if (config.setupWorktree.length > 0) output.setupWorktree = config.setupWorktree;
+  if (config.setupWorktreeWait !== null) output.setupWorktreeWait = config.setupWorktreeWait;
+  if (config.teardownWorktree.length > 0) output.teardownWorktree = config.teardownWorktree;
+  if (config.projectActions.length > 0) output.projectActions = sanitizeProjectActions(config.projectActions).map(withoutEmptyIcon);
+  if (config.draftStarters.length > 0) output.draftStarters = config.draftStarters;
+  if (config.plansDir !== null) output.plansDir = config.plansDir;
+  for (const [key, value] of foreignSharedEntriesOf(document)) defineOwnEntry(output, key, value);
+  return `${JSON.stringify(output, null, 2)}\n`;
 };
 
 /**
@@ -380,6 +442,10 @@ export const applySharedProjectSetupPatch = (current, patch) => {
   if ('setupWorktreeWait' in patch) {
     if (patch.setupWorktreeWait !== null && typeof patch.setupWorktreeWait !== 'boolean') throw new Error('setupWorktreeWait must be a boolean or null');
     next.setupWorktreeWait = patch.setupWorktreeWait;
+  }
+  if ('teardownWorktree' in patch) {
+    if (!Array.isArray(patch.teardownWorktree)) throw new Error('teardownWorktree must be an array of commands');
+    next.teardownWorktree = sanitizeSetupCommands(patch.teardownWorktree);
   }
   if ('projectActions' in patch) {
     if (!Array.isArray(patch.projectActions)) throw new Error('projectActions must be an array');

@@ -1,16 +1,26 @@
 import { create } from 'zustand';
-import type { OpencodeClient, Session } from '@opencode-ai/sdk/v2';
+import type { Session } from '@/lib/opencode/model';
 import { opencodeClient } from '@/lib/opencode/client';
-import { filterManagedChatsForRuntime, listGlobalSessionPages, splitGlobalSessionsByArchived } from '@/stores/globalSessions';
+import { filterManagedChatsForRuntime, listGlobalSessionPages, splitGlobalSessionsByArchived, type SessionPageLister } from '@/stores/globalSessions';
 import { getReviewTransferDirection, type ReviewTransferDirection } from '@/lib/reviewFlow';
 import { getOriginalSessionID, getReviewSessionID } from '@/lib/sessionReviewMetadata';
 import { normalizePath } from '@/lib/pathNormalization';
 import { raiseSessionOrderingBaselines } from '@/sync/session-ordering';
 import { mapWithConcurrency } from '@/lib/concurrency';
-import { persistManagedChatSessions, readManagedChatSessions } from '@/sync/persist-cache';
+import { captureRuntimeInstance } from '@/lib/runtime-switch';
+import {
+  persistGlobalSessionSnapshot,
+  persistManagedChatSessions,
+  readGlobalSessionSnapshot,
+  readManagedChatSessions,
+} from '@/sync/persist-cache';
 import { isVSCodeRuntime } from '@/lib/desktop';
-import { ensureChatsRootDirectory, getChatsRootForHome } from '@/lib/chatDirectories';
+import { isVSCodeWithoutWorkspace } from '@/lib/vscodeBootstrap';
+import { spaceIdOfDirectory } from '@/lib/spaces/space-route';
+import { useSpacesStore, type SpaceMark } from '@/lib/spaces/spaces-store';
+import { ensureChatsRootDirectory, getChatsRoot } from '@/lib/chatDirectories';
 import { countSyncPerformance } from '@/sync/performance-diagnostics';
+import { isSessionArchived } from '@/lib/sessionArchive';
 import {
   applyGlobalSessionStructureMutations,
   buildGlobalSessionStructure,
@@ -42,16 +52,32 @@ type GlobalSessionsState = {
   reviewTransferBySessionId: Map<string, ReviewTransferDirection>;
   mutationRevision: number;
   mutationRevisionBySessionId: Map<string, number>;
+  /** A complete global snapshot has arrived for this runtime. */
   hasLoaded: boolean;
+  /** Published only by complete loads. Partial head checks cannot prove absence. */
+  authoritativeSessions: Session[] | null;
   managedChatsHydrated: boolean;
   status: GlobalSessionsStatus;
   /** Re-read the persisted managed-chats snapshot after the chats root is
       warm; retain newer mutations and stop after an authoritative load. */
   rehydrateManagedChatSessions: () => void;
   loadSessions: (fallbackActive?: Session[]) => Promise<LoadResult>;
+  refreshSessionHead: () => Promise<boolean>;
+  /**
+   * Reads the newest page for a surface that lists only recent sessions and
+   * keeps no complete list (the desktop Mini Chat). The page is merged without
+   * authority; resolves false when it could not be read.
+   */
+  refreshRecentSessions: () => Promise<boolean>;
   refreshSessionsForDirectories: (directories: Iterable<string>, fallbackActive?: Session[]) => Promise<LoadResult>;
   applySnapshot: (activeSessions: Session[], archivedSessions: Session[], status?: GlobalSessionsStatus) => void;
   applySessionMutations: (mutations: readonly GlobalSessionMutation[]) => void;
+  /**
+   * A change to the session that waits for its turn's end
+   * (`session-event-router.ts`) is still a mutation: a load that started
+   * before it must not overwrite the record it will apply to. Publishes no list.
+   */
+  noteDeferredSessionUpdate: (sessionId: string) => void;
   upsertSession: (session: Session) => void;
   upsertSessions: (sessions: Session[]) => void;
   removeSessions: (ids: Iterable<string>) => void;
@@ -61,41 +87,59 @@ type GlobalSessionsState = {
   resetForRuntimeSwitch: () => void;
 };
 
-const PAGE_SIZE = 500;
+const PAGE_SIZE = 200;
+const HEAD_PAGE_SIZE = 20;
+// The Mini Chat switcher lists ten root sessions; their sub-agent sessions and
+// archived records share the newest-first page with them.
+const RECENT_PAGE_SIZE = 50;
 const DIRECTORY_SESSION_REFRESH_CONCURRENCY = 2;
-let directorySessionRefreshActive = 0;
-const directorySessionRefreshWaiters: Array<() => void> = [];
+type DirectoryRefreshEpoch = {
+  isCurrent: () => boolean;
+  active: number;
+  waiters: Array<(admitted: boolean) => void>;
+};
+const createDirectoryRefreshEpoch = (): DirectoryRefreshEpoch => ({ isCurrent: captureRuntimeInstance(), active: 0, waiters: [] });
+let directoryRefreshEpoch = createDirectoryRefreshEpoch();
+
+const getDirectoryRefreshEpoch = (): DirectoryRefreshEpoch => {
+  if (!directoryRefreshEpoch.isCurrent()) {
+    const retired = directoryRefreshEpoch;
+    directoryRefreshEpoch = createDirectoryRefreshEpoch();
+    for (const waiter of retired.waiters) waiter(false);
+    retired.waiters.length = 0;
+  }
+  return directoryRefreshEpoch;
+};
 
 const withDirectorySessionRefreshSlot = async <T>(task: () => Promise<T>): Promise<T> => {
-  if (directorySessionRefreshActive >= DIRECTORY_SESSION_REFRESH_CONCURRENCY) {
-    await new Promise<void>((resolve) => directorySessionRefreshWaiters.push(resolve));
+  const epoch = getDirectoryRefreshEpoch();
+  if (epoch.active >= DIRECTORY_SESSION_REFRESH_CONCURRENCY) {
+    const admitted = await new Promise<boolean>((resolve) => epoch.waiters.push(resolve));
+    if (!admitted) throw new Error('Runtime instance changed');
   } else {
-    directorySessionRefreshActive += 1;
+    epoch.active += 1;
   }
   try {
-    return await task();
+    if (!epoch.isCurrent()) throw new Error('Runtime instance changed');
+    const result = await task();
+    if (!epoch.isCurrent()) throw new Error('Runtime instance changed');
+    return result;
   } finally {
-    const next = directorySessionRefreshWaiters.shift();
-    if (next) next();
-    else directorySessionRefreshActive = Math.max(0, directorySessionRefreshActive - 1);
+    const next = epoch.waiters.shift();
+    if (next) next(true);
+    else epoch.active -= 1;
   }
 };
 
 let inflightLoad: Promise<LoadResult> | null = null;
+let inflightHead: Promise<boolean> | null = null;
+let inflightRecent: Promise<boolean> | null = null;
+// True while a page of an unfinished load is being merged. The managed-chats
+// snapshot is written from complete loads only, never from a partial list.
+let mergingSessionPage = false;
 // Bumped on runtime switch: an in-flight load from the previous instance must
 // not apply its (stale) snapshot after the reset.
 let loadGeneration = 0;
-
-export const mergeLiveSessionWithGlobalSession = (
-  liveSession: Session,
-  globalSession: Session,
-): Session => {
-  const merged = mergeSessionDirectoryMetadata(liveSession, globalSession);
-  if (merged.share !== globalSession.share) {
-    return { ...merged, share: globalSession.share };
-  }
-  return merged;
-};
 
 const buildSessionsByDirectory = (sessions: Session[]): Map<string, Session[]> => {
   const next = new Map<string, Session[]>();
@@ -114,42 +158,109 @@ const buildSessionsByDirectory = (sessions: Session[]): Map<string, Session[]> =
   return next;
 };
 
+// A `session.patched` can change any of these without advancing `updated`, so
+// a signature without them reads a usage or selection patch as no change and
+// drops it.
+const sessionUsageSignature = (session: Session): string => [
+  sessionSpendSignature(session),
+  sessionSelectionSignature(session),
+].join(':');
+
+// What every step of a running turn changes (OpenCode reports usage after each
+// step). The sidebar paints none of it.
+const sessionSpendSignature = (session: Session): string => `${session.cost ?? 0}:${JSON.stringify(session.tokens ?? null)}`;
+
+const sessionSelectionSignature = (session: Session): string => [
+  JSON.stringify(session.model ?? null),
+  JSON.stringify(session.permissions ?? null),
+  JSON.stringify(session.outcome ?? null),
+  JSON.stringify(session.revert ?? null),
+  session.subpath ?? null,
+].join(':');
+
 const getSessionSignature = (session: Session): string => {
-  const record = session as Session & { parentID?: string | null; slug?: string | null };
   return [
     session.id,
+    session.projectID,
     session.title ?? '',
-    record.parentID ?? '',
-    record.slug ?? '',
+    session.agent ?? '',
+    session.parentID ?? '',
     session.time?.created ?? 0,
     session.time?.updated ?? 0,
     session.time?.archived ?? 0,
-    session.share?.url ?? '',
-    JSON.stringify((session as Session & { metadata?: unknown }).metadata ?? null),
+    // A view changes no `updated`; without these it would read as no change.
+    session.time?.idle ?? 0,
+    session.time?.viewed ?? 0,
+    JSON.stringify(session.metadata ?? null),
     resolveGlobalSessionDirectory(session) ?? '',
+    sessionUsageSignature(session),
   ].join(':');
 };
 
 const getSessionStructuralSignature = (session: Session): string => {
-  const record = session as Session & { parentID?: string | null; slug?: string | null };
   return [
     session.id,
+    session.projectID,
     session.title ?? '',
-    record.parentID ?? '',
-    record.slug ?? '',
+    session.agent ?? '',
+    session.parentID ?? '',
     session.time?.created ?? 0,
     session.time?.archived ?? 0,
-    session.share?.url ?? '',
-    JSON.stringify((session as Session & { metadata?: unknown }).metadata ?? null),
+    // A finished turn and a view of it decide the unread mark, so they publish
+    // at once instead of waiting with the deferred updates. So does a
+    // selection change. Spend (cost, tokens) is left out: each step of a turn
+    // changes it, and publishing it rebuilt the whole sidebar once per step.
+    session.time?.idle ?? 0,
+    session.time?.viewed ?? 0,
+    JSON.stringify(session.metadata ?? null),
     resolveGlobalSessionDirectory(session) ?? '',
+    sessionSelectionSignature(session),
   ].join(':');
 };
 
-export const isGlobalSessionRecencyOnlyUpdate = (existing: Session, incoming: Session): boolean => {
+/**
+ * Whether `incoming` differs from the published `existing` only in what a
+ * running turn changes at every step: `time.updated` and spend. Such an update
+ * waits for the turn's end (`session-event-router.ts`); anything else
+ * publishes at once.
+ */
+export const isGlobalSessionDeferrableUpdate = (existing: Session, incoming: Session): boolean => {
   const merged = mergeSessionDirectoryMetadata(incoming, existing);
-  return existing.time?.updated !== merged.time?.updated
-    && getSessionStructuralSignature(existing) === getSessionStructuralSignature(merged);
+  const changed = existing.time?.updated !== merged.time?.updated
+    || sessionSpendSignature(existing) !== sessionSpendSignature(merged);
+  return changed && getSessionStructuralSignature(existing) === getSessionStructuralSignature(merged);
 };
+
+/**
+ * Records read from a persisted snapshot. They omit fields the sidebar does
+ * not paint, so one never stands in for a complete record with the same
+ * signature: the first live or authoritative copy replaces it.
+ */
+const persistedSeedRecords = new WeakSet<Session>();
+
+const markPersistedSeed = (sessions: Session[]): Session[] => {
+  for (const session of sessions) persistedSeedRecords.add(session);
+  return sessions;
+};
+
+/**
+ * The startup seed: managed chats and the global snapshot of every other
+ * directory. Never authoritative; `hasLoaded` stays false until a complete
+ * load replaces it.
+ */
+const readPersistedSessionSeed = (): Session[] => {
+  const chats = readManagedChatSessions();
+  const chatIds = new Set(chats.map((session) => session.id));
+  const others = readGlobalSessionSnapshot().filter((session) => !chatIds.has(session.id));
+  return markPersistedSeed(sortSessionsByUpdated([...chats, ...others]));
+};
+
+/** Whether `existing` can stay in place of `incoming`. */
+const isSameSessionRecord = (existing: Session, incoming: Session): boolean => (
+  existing === incoming
+  || ((!persistedSeedRecords.has(existing) || persistedSeedRecords.has(incoming))
+    && getSessionSignature(existing) === getSessionSignature(incoming))
+);
 
 const sameSessionList = (prev: Session[], next: Session[]): boolean => {
   if (prev === next) {
@@ -159,7 +270,7 @@ const sameSessionList = (prev: Session[], next: Session[]): boolean => {
     return false;
   }
   for (let index = 0; index < prev.length; index += 1) {
-    if (getSessionSignature(prev[index]) !== getSessionSignature(next[index])) {
+    if (!isSameSessionRecord(prev[index], next[index])) {
       return false;
     }
   }
@@ -224,10 +335,13 @@ type DirectoryPageResult = {
   errors: unknown[];
 };
 
+/** The session-list transport, bound once so paging code stays testable. */
+const listSessionPage: SessionPageLister = (options) => opencodeClient.listSessionsPage(options);
+
 const fetchDirectoryPages = async (
-  sdk: OpencodeClient,
   directories: Set<string>,
 ): Promise<DirectoryPageResult> => {
+  const isCurrent = captureRuntimeInstance();
   const currentDirectory = normalizePath(opencodeClient.getDirectory());
   const orderedDirectories = [...directories].sort((left, right) => {
     if (left === currentDirectory) return -1;
@@ -236,16 +350,17 @@ const fetchDirectoryPages = async (
   });
   const results = await mapWithConcurrency(orderedDirectories, DIRECTORY_SESSION_REFRESH_CONCURRENCY, async (directory) => {
     try {
+      if (!isCurrent()) throw new Error('Runtime instance changed');
       return {
         status: 'fulfilled' as const,
         value: {
           directory,
-          // One inclusive request per directory: the server has no filter that
-          // returns only active sessions including restored (`time.archived`
-          // falsy-but-present) rows, so fetch everything and split client-side.
-          sessions: await withDirectorySessionRefreshSlot(() => (
-            listGlobalSessionPages(sdk, { directory, archived: true, narrowToArchived: false, pageSize: PAGE_SIZE })
-          )),
+          // One request per directory, split client-side: OpenCode's archived
+          // filter cannot see sessions the server's archive file marks.
+          sessions: await withDirectorySessionRefreshSlot(() => {
+            if (!isCurrent()) throw new Error('Runtime instance changed');
+            return listGlobalSessionPages(listSessionPage, { directory, pageSize: PAGE_SIZE });
+          }),
         },
       };
     } catch (reason) {
@@ -275,7 +390,7 @@ const upsertSessionIntoList = (sessions: Session[], session: Session): Session[]
     return [session, ...sessions];
   }
   const mergedSession = mergeSessionDirectoryMetadata(session, sessions[index]);
-  if (getSessionSignature(sessions[index]) === getSessionSignature(mergedSession)) {
+  if (isSameSessionRecord(sessions[index], mergedSession)) {
     return sessions;
   }
   const next = [...sessions];
@@ -323,13 +438,35 @@ const mergeSessionLists = (existing: Session[], incoming?: Session[]): Session[]
   return ordered;
 };
 
+/**
+ * Adds the live directory-store sessions this list does not hold yet.
+ *
+ * A record already held, active or archived, always stands: this list hears
+ * every session event and action result itself, while a directory store can
+ * keep an old copy of a session it does not own. Letting that copy win put
+ * sessions the user had marked done back under "In work".
+ */
+const addUnlistedLiveSessions = (active: Session[], archived: Session[], live?: Session[]): Session[] => {
+  if (!live || live.length === 0) return active;
+  const listed = new Set([...active, ...archived].map((session) => session.id));
+  const unlisted = live.filter((session) => {
+    if (listed.has(session.id)) return false;
+    listed.add(session.id);
+    return true;
+  });
+  return unlisted.length > 0 ? [...active, ...unlisted] : active;
+};
+
 const applySnapshot = (
   state: GlobalSessionsState,
   activeSessions: Session[],
   archivedSessions: Session[],
   status: GlobalSessionsStatus,
+  /** False for a partial page merged mid-load: the lists are incomplete, so
+      they must not claim the authority `hasLoaded` grants. */
+  markLoaded = status === 'ready',
 ): Partial<GlobalSessionsState> | GlobalSessionsState => {
-  if (isVSCodeRuntime()) {
+  if (isVSCodeRuntime() && !isVSCodeWithoutWorkspace()) {
     activeSessions = filterManagedChatsForRuntime(activeSessions, true);
     archivedSessions = filterManagedChatsForRuntime(archivedSessions, true);
   }
@@ -359,22 +496,48 @@ const applySnapshot = (
     && nextArchivedSessions === state.archivedSessions
     && nextSessionsByDirectory === state.sessionsByDirectory
     && nextReviewTransferMap === state.reviewTransferBySessionId
-    && state.hasLoaded
     && state.status === status
+    && !markLoaded
   ) {
     return state;
   }
 
-  return {
+  const snapshot: Partial<GlobalSessionsState> = {
     activeSessions: nextActiveSessions,
     archivedSessions: nextArchivedSessions,
     entityById: nextEntityById,
     structure: nextStructure,
     sessionsByDirectory: nextSessionsByDirectory,
     reviewTransferBySessionId: nextReviewTransferMap,
-    hasLoaded: true,
+    hasLoaded: markLoaded ? true : state.hasLoaded,
     status,
   };
+  if (markLoaded) snapshot.authoritativeSessions = [...nextActiveSessions, ...nextArchivedSessions];
+  return snapshot;
+};
+
+/**
+ * Merge one page of an in-flight global load into the visible lists. Never a
+ * replacement: the store may already hold the persisted managed-chats seed and
+ * earlier pages, and those must stay visible while pagination continues.
+ * Sessions the page reclassifies move buckets; mutations newer than the load's
+ * baseline win, so an archive or delete made while the page was in flight is
+ * not undone.
+ */
+const mergeSessionPage = (
+  state: GlobalSessionsState,
+  active: Session[],
+  archived: Session[],
+  baselineRevision: number,
+): Partial<GlobalSessionsState> | GlobalSessionsState => {
+  const incomingActiveIds = new Set(active.map((session) => session.id));
+  const incomingArchivedIds = new Set(archived.map((session) => session.id));
+  const mergedActive = mergeSessionLists(state.activeSessions, active)
+    .filter((session) => !incomingArchivedIds.has(session.id));
+  const mergedArchived = mergeSessionLists(state.archivedSessions, archived)
+    .filter((session) => !incomingActiveIds.has(session.id));
+  const reconciled = overlayMutationsSince(state, mergedActive, mergedArchived, baselineRevision);
+  return applySnapshot(state, reconciled.activeSessions, reconciled.archivedSessions, state.status, false);
 };
 
 const overlayMutationsSince = (
@@ -439,10 +602,10 @@ const updateSessionsByDirectory = (
   const affectedDirectories = new Set<string>();
   const entityChangedDirectories = new Set<string>();
   for (const mutation of mutations) {
-    const previousDirectory = mutation.previous && !mutation.previous.time?.archived
+    const previousDirectory = mutation.previous && !isSessionArchived(mutation.previous)
       ? resolveGlobalSessionDirectory(mutation.previous)
       : null;
-    const nextDirectory = mutation.next && !mutation.next.time?.archived
+    const nextDirectory = mutation.next && !isSessionArchived(mutation.next)
       ? resolveGlobalSessionDirectory(mutation.next)
       : null;
     if (previousDirectory) affectedDirectories.add(previousDirectory);
@@ -476,7 +639,7 @@ const applySessionMutations = (
   requestedMutations: readonly GlobalSessionMutation[],
 ): Partial<GlobalSessionsState> => {
   let mutations = requestedMutations;
-  if (isVSCodeRuntime()) {
+  if (isVSCodeRuntime() && !isVSCodeWithoutWorkspace()) {
     mutations = requestedMutations.filter((mutation) => (
       mutation.type === 'remove'
       || filterManagedChatsForRuntime([mutation.session], true).length > 0
@@ -514,7 +677,7 @@ const applySessionMutations = (
       nextEntityById ??= new Map(state.entityById);
       nextEntityById.delete(sessionId);
       structureMutations.push({ sessionId, previous: existingSession, next: null });
-      if (existingSession.time?.archived) {
+      if (isSessionArchived(existingSession)) {
         archivedChanged = true;
         removeMember(archivedIds, archivedAdditions, sessionId);
       } else {
@@ -525,12 +688,12 @@ const applySessionMutations = (
     }
 
     const sessionWithMetadata = mergeSessionDirectoryMetadata(mutation.session, existingSession);
-    if (existingSession && getSessionSignature(existingSession) === getSessionSignature(sessionWithMetadata)) continue;
+    if (existingSession && isSameSessionRecord(existingSession, sessionWithMetadata)) continue;
     nextEntityById ??= new Map(state.entityById);
     nextEntityById.set(sessionId, sessionWithMetadata);
     structureMutations.push({ sessionId, previous: existingSession, next: sessionWithMetadata });
-    const isArchived = Boolean(sessionWithMetadata.time?.archived);
-    const wasArchived = Boolean(existingSession?.time?.archived);
+    const isArchived = isSessionArchived(sessionWithMetadata);
+    const wasArchived = existingSession ? isSessionArchived(existingSession) : false;
     if (existingSession) {
       if (wasArchived) archivedChanged = true;
       else activeChanged = true;
@@ -600,14 +763,14 @@ const buildManagedChatSessionsState = (sessions: Session[], archivedSessions: Se
   reviewTransferBySessionId: buildReviewTransferMap(sessions),
 });
 
-const initialManagedChatSessions = readManagedChatSessions();
-const initialState = buildManagedChatSessionsState(initialManagedChatSessions);
+const initialState = buildManagedChatSessionsState(readPersistedSessionSeed());
 
 export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => ({
   ...initialState,
   mutationRevision: 0,
   mutationRevisionBySessionId: new Map(),
   hasLoaded: false,
+  authoritativeSessions: null,
   managedChatsHydrated: false,
   status: 'idle',
 
@@ -624,13 +787,17 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
     set((state) => applySessionMutations(state, mutations));
   },
 
+  noteDeferredSessionUpdate: (sessionId) => {
+    set((state) => mutationRevisionPatch(state, [sessionId]));
+  },
+
   // The module-init seed and runtime reset read the persisted snapshot before
   // the server-resolved chats root is available, so relocated directories are
   // filtered out of the stale sidebar paint until this runs after the warm-up.
   rehydrateManagedChatSessions: () => {
     const state = get();
     if (state.managedChatsHydrated || state.hasLoaded) return;
-    const hydrated = overlayMutationsSince(state, readManagedChatSessions(), state.archivedSessions, 0);
+    const hydrated = overlayMutationsSince(state, readPersistedSessionSeed(), state.archivedSessions, 0);
     const unchanged = sameSessionList(hydrated.activeSessions, state.activeSessions)
       && sameSessionList(hydrated.archivedSessions, state.archivedSessions);
     set(unchanged
@@ -641,17 +808,27 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
   resetForRuntimeSwitch: () => {
     loadGeneration += 1;
     inflightLoad = null;
+    inflightHead = null;
+    inflightRecent = null;
+    getDirectoryRefreshEpoch();
     set({
-      ...buildManagedChatSessionsState(readManagedChatSessions()),
+      ...buildManagedChatSessionsState(readPersistedSessionSeed()),
       mutationRevision: 0,
       mutationRevisionBySessionId: new Map(),
       hasLoaded: false,
+      authoritativeSessions: null,
       managedChatsHydrated: false,
       status: 'idle',
     });
   },
 
   loadSessions: async (fallbackActive) => {
+    const requestedGeneration = loadGeneration;
+    if (inflightHead) await inflightHead;
+    if (requestedGeneration !== loadGeneration) {
+      const state = get();
+      return { activeSessions: state.activeSessions, archivedSessions: state.archivedSessions };
+    }
     if (inflightLoad) {
       return inflightLoad;
     }
@@ -665,16 +842,28 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
         if (generation !== loadGeneration) return { activeSessions: [], archivedSessions: [] };
         rootsReady = true;
         get().rehydrateManagedChatSessions();
-        set((state) => (state.status === 'loading' ? state : { status: 'loading' }));
-        const sdk = opencodeClient.getSdkClient();
-        // One inclusive fetch, split client-side. The server's
-        // `time_archived IS NULL` active filter would exclude restored
-        // sessions (`time.archived` falsy-but-present), so an
-        // `archived: false` request cannot produce a truthful active list.
-        const allSessions = await listGlobalSessionPages(sdk, {
-          archived: true,
-          narrowToArchived: false,
+        // One fetch of every session, split client-side: archive state is
+        // OpenChamber's own, so the server list cannot filter on it.
+        // Thousands of sessions paginate for seconds. Show the newest page as
+        // soon as it lands and keep loading the rest silently; the complete
+        // snapshot below is still the only authoritative result.
+        let firstPageMerged = false;
+        // The marks of the isolated spaces the host merged in, applied with the snapshot below.
+        let spaceMarks: SpaceMark[] = [];
+        const allSessions = await listGlobalSessionPages(listSessionPage, {
           pageSize: PAGE_SIZE,
+          onSpaces: (spaces) => { spaceMarks = spaces ?? []; },
+          onPage: (page) => {
+            if (firstPageMerged || generation !== loadGeneration) return;
+            firstPageMerged = true;
+            const firstPage = splitGlobalSessionsByArchived(page);
+            mergingSessionPage = true;
+            try {
+              set((state) => mergeSessionPage(state, firstPage.active, firstPage.archived, baselineRevision));
+            } finally {
+              mergingSessionPage = false;
+            }
+          },
         });
 
         if (generation !== loadGeneration) {
@@ -683,6 +872,9 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
           return { activeSessions: [], archivedSessions: [] };
         }
         const { active, archived } = splitGlobalSessionsByArchived(allSessions);
+        // The marks first: a reader of the snapshot that asks which space a record belongs to
+        // must find the space that listed it.
+        useSpacesStore.getState().applyMarks(spaceMarks);
         set((state) => {
           const reconciled = overlayMutationsSince(state, active, archived, baselineRevision);
           return applySnapshot(state, reconciled.activeSessions, reconciled.archivedSessions, 'ready');
@@ -705,7 +897,7 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
         set((state) => {
           const reconciled = overlayMutationsSince(
             state,
-            mergeSessionLists(state.activeSessions, fallbackActive),
+            addUnlistedLiveSessions(state.activeSessions, state.archivedSessions, fallbackActive),
             state.archivedSessions,
             baselineRevision,
           );
@@ -717,6 +909,7 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
     })();
 
     inflightLoad = loadPromise;
+    set({ status: 'loading' });
     const clearInflightLoad = () => {
       if (inflightLoad === loadPromise) {
         inflightLoad = null;
@@ -724,6 +917,110 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
     };
     void loadPromise.then(clearInflightLoad, clearInflightLoad);
     return loadPromise;
+  },
+
+  refreshSessionHead: async () => {
+    if (inflightLoad) {
+      await inflightLoad;
+      return get().status === 'ready';
+    }
+    if (inflightHead) return inflightHead;
+    // A seed cannot establish the unchanged-record boundary for a head check.
+    if (!get().hasLoaded) {
+      await get().loadSessions();
+      return get().status === 'ready';
+    }
+    const generation = loadGeneration;
+    const baselineRevision = get().mutationRevision;
+    const known = get().entityById;
+    const headPromise = (async () => {
+      try {
+        let spaceMarks: SpaceMark[] = [];
+        const sessions = await listGlobalSessionPages(listSessionPage, {
+          pageSize: HEAD_PAGE_SIZE,
+          onSpaces: (spaces) => { spaceMarks = spaces ?? []; },
+          stopAfterPage: (page) => page.some((session) => {
+            const existing = known.get(session.id);
+            return existing && isSameSessionRecord(existing, mergeSessionDirectoryMetadata(session, existing));
+          }),
+        });
+        if (generation !== loadGeneration) return false;
+        // The first-page marks describe every space even when session coverage is partial.
+        const spacesState = useSpacesStore.getState();
+        if (spacesState.spaces.size !== spaceMarks.length || spaceMarks.some((mark) => {
+          const existing = spacesState.spaces.get(mark.id);
+          return !existing || existing.name !== mark.name || existing.state !== mark.state
+            || existing.projectDirectory !== mark.projectDirectory || existing.directory !== mark.directory;
+        })) spacesState.applyMarks(spaceMarks);
+        set((state) => {
+          const mutations: GlobalSessionMutation[] = [];
+          for (const session of sessions) {
+            if ((state.mutationRevisionBySessionId.get(session.id) ?? 0) > baselineRevision) continue;
+            const existing = state.entityById.get(session.id);
+            const merged = mergeSessionDirectoryMetadata(session, existing);
+            if (!existing || !isSameSessionRecord(existing, merged)) mutations.push({ type: 'upsert', session: merged });
+          }
+          return mutations.length > 0 ? applySessionMutations(state, mutations) : state;
+        });
+        raiseSessionOrderingBaselines(sessions.flatMap((session) => {
+          const committed = get().entityById.get(session.id);
+          return committed && !committed.time?.archived ? [committed] : [];
+        }));
+        return true;
+      } catch (error) {
+        if (generation === loadGeneration) console.warn('[GlobalSessions] Failed to refresh session head:', error);
+        return false;
+      }
+    })();
+    inflightHead = headPromise;
+    void headPromise.finally(() => { if (inflightHead === headPromise) inflightHead = null; });
+    return headPromise;
+  },
+
+  refreshRecentSessions: async () => {
+    // A complete list is kept current from its head; a running complete load
+    // answers for this one.
+    if (get().hasLoaded || inflightLoad) return get().refreshSessionHead();
+    if (inflightRecent) return inflightRecent;
+    const generation = loadGeneration;
+    const baselineRevision = get().mutationRevision;
+    const recentPromise = (async () => {
+      try {
+        await ensureChatsRootDirectory();
+        if (generation !== loadGeneration) return false;
+        get().rehydrateManagedChatSessions();
+        let spaceMarks: SpaceMark[] = [];
+        const sessions = await listGlobalSessionPages(listSessionPage, {
+          pageSize: RECENT_PAGE_SIZE,
+          onSpaces: (spaces) => { spaceMarks = spaces ?? []; },
+          stopAfterPage: () => true,
+        });
+        if (generation !== loadGeneration) return false;
+        // A complete load that started meanwhile publishes its own snapshot.
+        if (get().hasLoaded || inflightLoad) return true;
+        useSpacesStore.getState().applyMarks(spaceMarks);
+        const page = splitGlobalSessionsByArchived(sessions);
+        mergingSessionPage = true;
+        try {
+          set((state) => mergeSessionPage(state, page.active, page.archived, baselineRevision));
+        } finally {
+          mergingSessionPage = false;
+        }
+        const committed = get().entityById;
+        raiseSessionOrderingBaselines(page.active.flatMap((session) => {
+          const record = committed.get(session.id);
+          return record && !record.time?.archived ? [record] : [];
+        }));
+        return true;
+      } catch (error) {
+        // The lists stay as they were: an unread page says nothing about them.
+        if (generation === loadGeneration) console.warn('[GlobalSessions] Failed to read recent sessions:', error);
+        return false;
+      }
+    })();
+    inflightRecent = recentPromise;
+    void recentPromise.finally(() => { if (inflightRecent === recentPromise) inflightRecent = null; });
+    return recentPromise;
   },
 
   refreshSessionsForDirectories: async (directories, fallbackActive) => {
@@ -746,8 +1043,7 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
       return { activeSessions: state.activeSessions, archivedSessions: state.archivedSessions };
     }
     get().rehydrateManagedChatSessions();
-    const sdk = opencodeClient.getSdkClient();
-    const fetched = await fetchDirectoryPages(sdk, directorySet);
+    const fetched = await fetchDirectoryPages(directorySet);
 
     if (generation !== loadGeneration) {
       const state = get();
@@ -757,20 +1053,25 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
     if (fetched.errors.length > 0) {
       console.warn('[GlobalSessions] Failed to refresh sessions for some directories:', fetched.errors[0]);
     }
+    // A space that answered a directory read is reachable again, whatever the last global list said.
+    for (const directory of fetched.directories) {
+      const spaceId = spaceIdOfDirectory(directory);
+      if (spaceId !== null) useSpacesStore.getState().noteReachable(spaceId);
+    }
 
     const { active, archived } = splitGlobalSessionsByArchived(fetched.sessions);
     const refreshedActiveIds = active.map((session) => session.id);
 
     set((state) => {
-      let nextActiveSessions = replaceSessionsForDirectories(state.activeSessions, active, fetched.directories);
-      nextActiveSessions = mergeSessionLists(nextActiveSessions, fallbackActive);
-      if (sameSessionList(state.activeSessions, nextActiveSessions)) {
-        nextActiveSessions = state.activeSessions;
-      }
-
       let nextArchivedSessions = replaceSessionsForDirectories(state.archivedSessions, archived, fetched.directories);
       if (sameSessionList(state.archivedSessions, nextArchivedSessions)) {
         nextArchivedSessions = state.archivedSessions;
+      }
+
+      let nextActiveSessions = replaceSessionsForDirectories(state.activeSessions, active, fetched.directories);
+      nextActiveSessions = addUnlistedLiveSessions(nextActiveSessions, nextArchivedSessions, fallbackActive);
+      if (sameSessionList(state.activeSessions, nextActiveSessions)) {
+        nextActiveSessions = state.activeSessions;
       }
 
       const reconciled = overlayMutationsSince(state, nextActiveSessions, nextArchivedSessions, baselineRevision);
@@ -806,7 +1107,7 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
     const state = get();
     raiseSessionOrderingBaselines(refreshedActiveIds.flatMap((sessionId) => {
       const session = state.entityById.get(sessionId);
-      return session && !session.time?.archived ? [session] : [];
+      return session && !isSessionArchived(session) ? [session] : [];
     }));
     return { activeSessions: state.activeSessions, archivedSessions: state.archivedSessions };
   },
@@ -845,12 +1146,12 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
       const movedSessions: Session[] = [];
       for (const sessionId of idSet) {
         const session = state.entityById.get(sessionId);
-        if (!session || session.time?.archived) continue;
+        if (!session || isSessionArchived(session)) continue;
         movedSessions.push({
           ...session,
           time: {
             ...session.time,
-            archived: archivedAt,
+            archived: Math.max(archivedAt, session.time.updated),
           },
         });
       }
@@ -870,13 +1171,32 @@ export const useGlobalSessionsStore = create<GlobalSessionsState>((set, get) => 
   },
 }));
 
+/**
+ * Before the first complete load the store holds the seed, maybe a first page,
+ * and live upserts: a partial list. The global snapshot then keeps its saved
+ * contents plus explicit local mutations; from the first complete load on it
+ * follows the active list.
+ */
+const persistGlobalSnapshotFrom = (state: GlobalSessionsState, previous: GlobalSessionsState): void => {
+  if (state.hasLoaded) {
+    if (state.activeSessions !== previous.activeSessions || !previous.hasLoaded) {
+      persistGlobalSessionSnapshot(state.activeSessions);
+    }
+    return;
+  }
+  if (state.mutationRevision !== previous.mutationRevision) {
+    persistGlobalSessionSnapshot(overlayMutationsSince(state, readGlobalSessionSnapshot(), [], 0).activeSessions);
+  }
+};
+
 useGlobalSessionsStore.subscribe((state, previous) => {
   countSyncPerformance('globalSessionPublications');
+  // Both snapshots split sessions by the chats root, so they wait for it.
+  if (mergingSessionPage || getChatsRoot() === null) return;
   if (
-    getChatsRootForHome(null) !== null
-    && (state.activeSessions !== previous.activeSessions
-      || (!state.managedChatsHydrated && state.mutationRevision !== previous.mutationRevision)
-      || (state.hasLoaded && !previous.hasLoaded))
+    state.activeSessions !== previous.activeSessions
+    || (!state.managedChatsHydrated && state.mutationRevision !== previous.mutationRevision)
+    || (state.hasLoaded && !previous.hasLoaded)
   ) {
     // A local mutation can precede the initial load. Preserve the saved seed
     // and overlay its explicit mutations instead of persisting a partial list.
@@ -885,6 +1205,7 @@ useGlobalSessionsStore.subscribe((state, previous) => {
       : state.activeSessions;
     persistManagedChatSessions(sessions);
   }
+  persistGlobalSnapshotFrom(state, previous);
 });
 
 export const ensureGlobalSessionsLoaded = async (fallbackActive?: Session[]): Promise<LoadResult> => {
@@ -901,6 +1222,34 @@ export const ensureGlobalSessionsLoaded = async (fallbackActive?: Session[]): Pr
 export const refreshGlobalSessions = async (fallbackActive?: Session[]): Promise<LoadResult> => {
   return useGlobalSessionsStore.getState().loadSessions(fallbackActive);
 };
+
+// When the last complete load committed on this runtime; 0 before one. A
+// complete load always publishes a new `authoritativeSessions`, and a runtime
+// switch clears it.
+let completeLoadAt = 0;
+useGlobalSessionsStore.subscribe((state, previous) => {
+  if (state.authoritativeSessions === previous.authoritativeSessions) return;
+  completeLoadAt = state.authoritativeSessions ? Date.now() : 0;
+});
+
+/**
+ * The read for a list that has no poller and reads when it is shown (the
+ * mobile sessions sheet). The event stream keeps the list current, so a
+ * complete snapshot younger than `completeMaxAgeMs` is checked at its head
+ * only; an older, missing or failed one is read again in full. With thousands
+ * of sessions the complete read is many pages, which every opening of the
+ * sheet paid for through the relay.
+ */
+export const refreshGlobalSessionsWhenShown = async (completeMaxAgeMs: number, fallbackActive?: Session[]): Promise<void> => {
+  const state = useGlobalSessionsStore.getState();
+  const fresh = completeLoadAt > 0 && state.status === 'ready' && Date.now() - completeLoadAt < completeMaxAgeMs;
+  if (fresh) await state.refreshSessionHead();
+  else await state.loadSessions(fallbackActive);
+};
+
+export const refreshRecentGlobalSessions = (): Promise<boolean> => (
+  useGlobalSessionsStore.getState().refreshRecentSessions()
+);
 
 export const refreshGlobalSessionsForDirectories = async (
   directories: Iterable<string>,

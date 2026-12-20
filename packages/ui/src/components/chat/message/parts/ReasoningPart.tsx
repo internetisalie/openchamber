@@ -1,39 +1,48 @@
 import React from 'react';
 import { animate, type AnimationPlaybackControls } from 'motion';
-import type { Part } from '@opencode-ai/sdk/v2';
+import type { Part } from '@/lib/opencode/model';
 import { cn } from '@/lib/utils';
+import { isInvisibleText } from '@/lib/invisibleText';
 import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { Icon } from '@/components/icon/Icon';
-import { BusyDots } from './BusyDots';
+import type { IconName } from '@/components/icon/icons';
+import { BusyDots } from '@/components/ui/busy-dots';
+import { BlockBody } from './BlockLine';
 import { useI18n } from '@/lib/i18n';
 import { useUIStore } from '@/stores/useUIStore';
 import { MarkdownRenderer } from '../../MarkdownRenderer';
+import type { MarkdownVariant } from '../../MarkdownRendererImpl';
 import { useStreamingTextThrottle } from '../../hooks/useStreamingTextThrottle';
 import { commitStreamedText } from '../../lib/streamTextCommit';
 import type { StreamPhase } from '../types';
+import { useReasoningReveal } from '@/components/chat/search/reasoningReveal';
+import { dispatchRowExpand } from '@/components/chat/lib/scroll/timelineScrollIntent';
 
 const TOOL_ROW_TEXT_CLASS = '!text-[length:var(--text-meta)] !leading-5 sm:!leading-6 tracking-normal';
-const TOOL_ROW_TITLE_CLASS = cn('typography-meta font-medium', TOOL_ROW_TEXT_CLASS);
+// A row's name is its label: muted, regular weight, icon included. Thinking
+// (and the notices drawn as this row: compaction, waits) has prose as its
+// detail, a preview, so the whole row stays muted; tool rows put what they
+// acted on in the foreground (ToolPart).
+const TOOL_ROW_TITLE_CLASS = cn('typography-meta font-normal', TOOL_ROW_TEXT_CLASS);
 const TOOL_ROW_DESCRIPTION_CLASS = cn('typography-meta', TOOL_ROW_TEXT_CLASS);
 
 type PartWithText = Part & { text?: string; content?: string; time?: { start?: number; end?: number } };
 
-type ReasoningVariant = 'thinking' | 'justification';
-
 const cleanReasoningText = (text: string): string => {
-    if (typeof text !== 'string' || text.trim().length === 0) {
+    if (typeof text !== 'string' || isInvisibleText(text)) {
         return '';
     }
 
     return text
         .split('\n')
         .map((line: string) => line.replace(/^>\s?/, '').trimEnd())
-        .filter((line: string) => line.trim().length > 0)
+        .filter((line: string) => !isInvisibleText(line))
         .join('\n')
         .trim();
 };
 
 const SUMMARY_MAX_CHARS = 80;
+const SUMMARY_SOURCE_CHARS = 4000;
 const EXPANDED_CONTENT_UNMOUNT_DELAY_MS = 200;
 const EXPANDED_CONTENT_TRANSITION = { duration: 0.2, ease: 'easeOut' as const };
 
@@ -44,6 +53,8 @@ const stripMarkdown = (text: string): string =>
         .replace(/<!--\s*-->/g, '')
         // Fenced code blocks → keep inner text on one line
         .replace(/```[\w]*\n?([\s\S]*?)```/g, (_, inner: string) => inner.trim())
+        // A fence the excerpt cut before its closing marker
+        .replace(/```[\w]*\n?/g, '')
         // Inline code
         .replace(/`([^`]+)`/g, '$1')
         // Bold + italic (*** / __)
@@ -65,11 +76,16 @@ const getReasoningSummary = (text: string): string => {
         return '';
     }
 
+    // The header shows the opening words, so only the start of the text is
+    // read: the strip patterns rescan from every unclosed `[`, `_` or `*`, and
+    // a long trace full of them took hundreds of milliseconds.
+    const cutShort = text.length > SUMMARY_SOURCE_CHARS;
+    const source = cutShort ? text.slice(0, SUMMARY_SOURCE_CHARS) : text;
     // Strip markdown, then collapse all whitespace runs into single spaces.
-    const flat = stripMarkdown(text).replace(/\s+/g, ' ').trim();
+    const flat = stripMarkdown(source).replace(/\s+/g, ' ').trim();
 
     if (flat.length <= SUMMARY_MAX_CHARS) {
-        return flat;
+        return cutShort && flat ? `${flat}…` : flat;
     }
 
     // Cut at a word boundary before the limit, then append ellipsis.
@@ -80,14 +96,35 @@ const getReasoningSummary = (text: string): string => {
 
 type ReasoningTimelineBlockProps = {
     text: string;
-    variant: ReasoningVariant;
     blockId: string;
     time?: { start?: number; end?: number };
-    showDuration?: boolean;
     isStreaming?: boolean;
     actions?: React.ReactNode;
     /** Override the initial expanded state. Defaults to `isStreaming`. */
     defaultExpanded?: boolean;
+    /**
+     * Opens while it streams and folds when it ends. Off keeps a streaming
+     * block folded to its header, so a block closing does not move the chat.
+     */
+    expandWhileStreaming?: boolean;
+    /** Opens the block whenever it changes to a new non-zero value (a search hit in it). */
+    revealRequest?: number;
+    /** The message this reasoning belongs to; search finds and highlights the block by it. */
+    reasoningMessageId?: string;
+    /**
+     * Presentation for rows that borrow this block for something other than
+     * reasoning (a compaction summary): its own icon, title, toggle labels,
+     * body typography and box height.
+     */
+    presentation?: {
+        icon: IconName;
+        iconClassName?: string;
+        title: React.ReactNode;
+        expandLabel: string;
+        collapseLabel: string;
+        markdownVariant: MarkdownVariant;
+        maxHeightClassName: string;
+    };
 };
 
 type ExpansionState = {
@@ -97,16 +134,19 @@ type ExpansionState = {
 
 export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
     text,
-    variant,
     blockId,
     time,
     isStreaming = false,
     actions,
     defaultExpanded,
+    expandWhileStreaming = true,
+    revealRequest = 0,
+    reasoningMessageId,
+    presentation,
 }) => {
     const { t } = useI18n();
     const hasEnded = typeof time?.end === 'number';
-    const canAutoExpand = isStreaming && !hasEnded;
+    const canAutoExpand = expandWhileStreaming && isStreaming && !hasEnded;
     const [expansion, setExpansion] = React.useState<ExpansionState>(() => {
         if (defaultExpanded === true) {
             return { expanded: true, source: 'user' };
@@ -117,6 +157,14 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
         ? canAutoExpand && expansion.expanded
         : expansion.expanded;
     const [shouldRenderExpandedContent, setShouldRenderExpandedContent] = React.useState(defaultExpanded === true || canAutoExpand);
+    // Adjusted during render so the opened body is in the DOM on the first
+    // commit, where the search highlight looks for it.
+    const [handledReveal, setHandledReveal] = React.useState(0);
+    if (revealRequest !== 0 && revealRequest !== handledReveal) {
+        setHandledReveal(revealRequest);
+        setExpansion({ expanded: true, source: 'user' });
+        setShouldRenderExpandedContent(true);
+    }
     const contentId = React.useId();
     const contentRef = React.useRef<HTMLDivElement>(null);
     const contentAnimationRef = React.useRef<AnimationPlaybackControls | null>(null);
@@ -132,6 +180,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
     // scroller) and only reaches the chat once the box sits at its top.
     const scrollBoxRef = React.useRef<HTMLElement | null>(null);
     const followBoxEndRef = React.useRef(true);
+    const lastBoxScrollTopRef = React.useRef(0);
     const touchStartYRef = React.useRef<number | null>(null);
     const releaseBoxFollow = React.useCallback(() => {
         followBoxEndRef.current = false;
@@ -152,7 +201,14 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
     const handleBoxScroll = React.useCallback((event: React.UIEvent<HTMLElement>) => {
         const node = event.currentTarget;
         const distanceToEnd = node.scrollHeight - node.clientHeight - node.scrollTop;
-        followBoxEndRef.current = distanceToEnd <= 2;
+        // A queued automatic scroll can arrive after markdown has grown again.
+        // Only upward movement releases follow; a larger bottom gap does not.
+        if (distanceToEnd <= 2) {
+            followBoxEndRef.current = true;
+        } else if (node.scrollTop < lastBoxScrollTopRef.current - 1) {
+            followBoxEndRef.current = false;
+        }
+        lastBoxScrollTopRef.current = node.scrollTop;
     }, []);
 
     React.useEffect(() => {
@@ -166,6 +222,8 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
             if (!followBoxEndRef.current) return;
             const end = node.scrollHeight - node.clientHeight;
             if (end - node.scrollTop > 1) node.scrollTop = end;
+            // Record the actual (possibly clamped) position before scroll fires.
+            lastBoxScrollTopRef.current = node.scrollTop;
         };
         // Growth lands asynchronously (markdown commits off the render pass),
         // so the content box is observed rather than the text prop.
@@ -175,12 +233,16 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
         return () => observer.disconnect();
     }, [isStreaming, shouldRenderExpandedContent]);
 
-    const summary = React.useMemo(() => getReasoningSummary(text), [text]);
+    // The header shows no summary while the part streams.
+    const summary = React.useMemo(() => (isStreaming ? '' : getReasoningSummary(text)), [isStreaming, text]);
     const toggleAriaLabel = isExpanded
-        ? t('chat.reasoningTrace.collapseAria')
-        : t('chat.reasoningTrace.expandAria');
+        ? presentation?.collapseLabel ?? t('chat.reasoningTrace.collapseAria')
+        : presentation?.expandLabel ?? t('chat.reasoningTrace.expandAria');
+    const title = presentation?.title ?? t('chat.reasoningTrace.thinking');
 
+    const rowRef = React.useRef<HTMLDivElement>(null);
     const handleToggle = React.useCallback(() => {
+        if (!isExpanded) dispatchRowExpand(rowRef.current);
         setShouldRenderExpandedContent(true);
         setExpansion({ expanded: !isExpanded, source: 'user' });
     }, [isExpanded]);
@@ -318,7 +380,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
     // reasoning starts even before the block-level reveal (commitStreamedText)
     // has committed a first complete line — otherwise "Thinking…" never shows
     // for the first moments of a short, single-paragraph response.
-    if (!isStreaming && (!text || text.trim().length === 0)) {
+    if (!isStreaming && isInvisibleText(text)) {
         return null;
     }
 
@@ -330,7 +392,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                     messageId={blockId}
                     isAnimated={false}
                     isStreaming={isStreaming}
-                    variant="reasoning"
+                    variant={presentation?.markdownVariant ?? 'reasoning'}
                 />
             </div>
             {actions ? (
@@ -344,7 +406,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
     );
 
     return (
-        <div data-reasoning-block-id={blockId} data-message-text-export-root="true">
+        <div ref={rowRef} data-reasoning-block-id={blockId} data-reasoning-message-id={reasoningMessageId} data-message-text-export-root="true">
             <div
                 role="button"
                 tabIndex={0}
@@ -352,12 +414,12 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                 aria-controls={contentId}
                 aria-label={toggleAriaLabel}
                 className={cn(
-                    'group/tool flex gap-1.5 pr-2 pl-px py-1.5 rounded-xl cursor-pointer items-center',
+                    'group/tool flex gap-1.5 pe-2 ps-px py-1.5 rounded-xl cursor-pointer items-center',
                 )}
                 onClick={handleToggle}
                 onKeyDown={handleKeyDown}
             >
-                <div className="flex items-center gap-1.5 flex-shrink-0">
+                <div className={cn('flex items-center gap-1.5', presentation ? 'min-w-0 max-w-full' : 'flex-shrink-0')}>
                     <div className="relative h-3.5 w-3.5 flex-shrink-0 cursor-pointer">
                         <div
                             className={cn(
@@ -367,7 +429,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                             )}
                             style={{ color: 'var(--tools-icon)' }}
                         >
-                            <Icon name="brain-ai-3" className="h-3.5 w-3.5" />
+                            <Icon name={presentation?.icon ?? 'brain-ai-3'} className={cn('h-3.5 w-3.5', presentation?.iconClassName)} />
                         </div>
                         <div
                             className={cn(
@@ -382,23 +444,16 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                     </div>
 
                     {isStreaming ? (
-                        <span className={cn('flex items-center gap-1', TOOL_ROW_TITLE_CLASS)} style={{ color: 'var(--tools-title)' }}>
-                            <span>{t(variant === 'justification' ? 'chat.reasoningTrace.justification' : 'chat.reasoningTrace.thinking')}</span>
+                        <span className={cn('flex items-center gap-1', TOOL_ROW_TITLE_CLASS)} style={{ color: 'var(--tools-description)' }}>
+                            <span>{title}</span>
                             <BusyDots />
-                        </span>
-                    ) : isExpanded ? (
-                        <span
-                            className={TOOL_ROW_TITLE_CLASS}
-                            style={{ color: 'var(--tools-title)' }}
-                        >
-                            {t(variant === 'justification' ? 'chat.reasoningTrace.justification' : 'chat.reasoningTrace.thinking')}
                         </span>
                     ) : (
                         <span
                             className={TOOL_ROW_TITLE_CLASS}
-                            style={{ color: 'var(--tools-title)' }}
+                            style={{ color: 'var(--tools-description)' }}
                         >
-                            {t(variant === 'justification' ? 'chat.reasoningTrace.justification' : 'chat.reasoningTrace.thinking')}
+                            {title}
                         </span>
                     )}
                 </div>
@@ -407,7 +462,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                     {!isStreaming && !isExpanded && summary ? (
                         <span
                             className={cn('min-w-0 truncate', TOOL_ROW_DESCRIPTION_CLASS)}
-                            style={{ color: 'var(--tools-description)', opacity: 0.8 }}
+                            style={{ color: 'var(--tools-description)' }}
                             title={summary}
                         >
                             {summary}
@@ -429,23 +484,18 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                         overflowAnchor: 'none',
                     }}
                 >
-                    <div
-                        className="relative ml-2 pl-3 pb-1 pt-0.5"
+                    <BlockBody
+                        onToggle={handleToggle}
                         style={{
                             opacity: isExpanded ? 1 : 0,
                             transform: isExpanded ? 'translateY(0)' : 'translateY(-4px)',
                             transition: 'opacity 180ms ease-out, transform 180ms ease-out',
                         }}
                     >
-                        <span
-                            aria-hidden="true"
-                            className="pointer-events-none absolute left-0 top-0 bottom-0 w-px"
-                            style={{ backgroundColor: 'var(--tools-border)' }}
-                        />
                         <ScrollableOverlay
                             ref={scrollBoxRef}
                             as="div"
-                            outerClassName="max-h-80"
+                            outerClassName={presentation?.maxHeightClassName ?? 'max-h-80'}
                             className="p-0"
                             useScrollShadow
                             scrollShadowSize={36}
@@ -458,7 +508,7 @@ export const ReasoningTimelineBlock: React.FC<ReasoningTimelineBlockProps> = ({
                         >
                             <div>{reasoningBody}</div>
                         </ScrollableOverlay>
-                    </div>
+                    </BlockBody>
                 </div>
             ) : null}
         </div>
@@ -476,7 +526,8 @@ const ReasoningPart = React.memo(({
     messageId,
     streamPhase,
 }: ReasoningPartProps) => {
-    const chatRenderMode = useUIStore((state) => state.chatRenderMode);
+    const expandWhileStreaming = useUIStore((state) => state.expandReasoningWhileStreaming);
+    const revealRequest = useReasoningReveal(messageId);
     const partWithText = part as PartWithText;
     const rawText = partWithText.text || partWithText.content || '';
     const textContent = React.useMemo(() => cleanReasoningText(rawText), [rawText]);
@@ -486,7 +537,7 @@ const ReasoningPart = React.memo(({
     // the message finished long ago (issue #2020). A part that has ended is
     // never streaming, even while the rest of the message still streams.
     const isLiveStreamPhase = streamPhase === 'streaming' || streamPhase === 'cooldown';
-    const isStreaming = chatRenderMode === 'live' && isLiveStreamPhase && typeof time?.end !== 'number';
+    const isStreaming = isLiveStreamPhase && typeof time?.end !== 'number';
     const throttledTextRaw = useStreamingTextThrottle({
         text: textContent,
         isStreaming,
@@ -500,17 +551,19 @@ const ReasoningPart = React.memo(({
     // While genuinely streaming, keep the block mounted even before the
     // block-level reveal commits a first line, so the busy header appears
     // immediately instead of waiting on committed text.
-    if (!isStreaming && (!throttledText || throttledText.trim().length === 0)) {
+    if (!isStreaming && isInvisibleText(throttledText)) {
         return null;
     }
 
     return (
         <ReasoningTimelineBlock
             text={throttledText}
-            variant="thinking"
             blockId={part.id || `${messageId}-reasoning`}
             time={time}
             isStreaming={isStreaming}
+            expandWhileStreaming={expandWhileStreaming}
+            revealRequest={revealRequest}
+            reasoningMessageId={messageId}
         />
     );
 });

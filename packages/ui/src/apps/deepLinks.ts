@@ -10,6 +10,8 @@
  * context — including, eventually, a tiny encoder shared with the native widget/extension.
  */
 
+import { isLinkIdentifier } from '@/lib/router/messageFocus';
+
 const DEEP_LINK_SCHEME = 'openchamber';
 
 export type SessionsFilter = 'all' | 'attention' | 'recent';
@@ -21,11 +23,11 @@ export type ViewTarget = 'files' | 'mcp' | 'instances' | 'update';
  * that keeps the "blocks" composable without leaking ad-hoc URL parsing into features.
  */
 export type DeepLinkIntent =
-  | { type: 'session'; sessionId: string; directory?: string }
+  | { type: 'session'; sessionId: string; directory?: string; messageId?: string }
   | { type: 'new-session'; directory?: string; projectId?: string; agent?: string; model?: string }
   | { type: 'sessions'; filter?: SessionsFilter }
   | { type: 'status' }
-  | { type: 'settings'; section?: string }
+  | { type: 'settings'; section?: string; providerId?: string }
   | { type: 'changes'; path?: string; staged?: boolean }
   | { type: 'view'; target: ViewTarget };
 
@@ -74,7 +76,14 @@ export function parseDeepLink(raw: string | null | undefined): DeepLinkIntent | 
       if (!sessionId) {
         return null;
       }
-      return { type: 'session', sessionId, directory: query.get('dir') ?? undefined };
+      // A message link (`?message=<id>`) also names the message to show.
+      const messageId = query.get('message')?.trim() ?? '';
+      return {
+        type: 'session',
+        sessionId,
+        directory: query.get('dir') ?? undefined,
+        ...(isLinkIdentifier(messageId) ? { messageId } : {}),
+      };
     }
 
     case 'new':
@@ -98,8 +107,17 @@ export function parseDeepLink(raw: string | null | undefined): DeepLinkIntent | 
     case 'status':
       return { type: 'status' };
 
-    case 'settings':
-      return { type: 'settings', section: rest[0] || query.get('section') || undefined };
+    case 'settings': {
+      const section = rest[0] || query.get('section') || undefined;
+      const provider = query.get('provider')?.trim();
+      // Only the Usage section interprets provider deep-links. Extension quota
+      // providers use the same id format (ext-...) as built-in providers.
+      const intent: DeepLinkIntent = { type: 'settings', section };
+      if (section === 'usage' && provider && /^[a-z0-9][a-z0-9-]{0,79}$/.test(provider)) {
+        intent.providerId = provider;
+      }
+      return intent;
+    }
 
     case 'changes':
       return {

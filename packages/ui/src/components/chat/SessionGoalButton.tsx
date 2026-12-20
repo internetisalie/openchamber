@@ -1,8 +1,9 @@
 import React from 'react';
 import { Icon } from '@/components/icon/Icon';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useSessionGoal } from '@/hooks/useSessionGoal';
+import { useGoalCheckAvailable, useSessionGoal } from '@/hooks/useSessionGoal';
 import { useSessionGoalArmStore } from '@/stores/useSessionGoalArmStore';
+import { useUIStore } from '@/stores/useUIStore';
 import { SESSION_GOAL_OBJECTIVE_CHAR_LIMIT } from '@/lib/sessionGoalMetadata';
 import { sessionGoalStatusColor } from '@/lib/sessionGoalPresentation';
 import { SessionGoalDialog } from '@/components/chat/SessionGoalDialog';
@@ -38,6 +39,12 @@ export const SessionGoalButton: React.FC<SessionGoalButtonProps> = React.memo(({
   const armed = useSessionGoalArmStore((state) => state.armed);
   const setArmed = useSessionGoalArmStore((state) => state.setArmed);
   const [dialogOpen, setDialogOpen] = React.useState(false);
+  // The goal loop checks every turn with Jev or the small model; with neither
+  // a goal would stop after two failed checks, so the button names the reason
+  // and opens the Small Model setting instead of arming. A goal that already
+  // exists stays manageable.
+  const canCheck = useGoalCheckAvailable(directory, !isVSCodeRuntime() && enabled);
+  const cannotCheck = !canCheck && !goal;
 
   // The goal loop runs in the web server; the VS Code extension only renders
   // goal state. Arming a goal there would create one nothing drives, so the
@@ -61,7 +68,9 @@ export const SessionGoalButton: React.FC<SessionGoalButtonProps> = React.memo(({
 
   const label = goal
     ? t('chat.goal.button.manageAria')
-    : (armed ? t('chat.goal.button.disarmAria') : t('chat.goal.button.armAria'));
+    : cannotCheck
+      ? t('chat.goal.button.noSmallModel')
+      : (armed ? t('chat.goal.button.disarmAria') : t('chat.goal.button.armAria'));
 
   // Any existing goal (live or completed) opens the manage dialog — a
   // completed goal must be removed there before a new one can be armed.
@@ -70,13 +79,19 @@ export const SessionGoalButton: React.FC<SessionGoalButtonProps> = React.memo(({
       setDialogOpen(true);
       return;
     }
+    // The tooltip names the missing Small Model; the click takes the user
+    // to the setting that fixes it.
+    if (cannotCheck) {
+      useUIStore.getState().openSettingsAt('sessions', 'sessions.small-model');
+      return;
+    }
     setArmed(!armed);
   };
 
   const button = (
     <button
       type="button"
-      className={footerIconButtonClass}
+      className={cn(footerIconButtonClass, cannotCheck && 'opacity-50')}
       style={iconColor ? { color: iconColor } : undefined}
       onClick={handleClick}
       // Same guard as PermissionAutoAcceptButton, but only for the ARM
@@ -144,7 +159,7 @@ export const SessionGoalObjectiveCounter: React.FC<SessionGoalObjectiveCounterPr
     <span
       className={cn(
         'flex-shrink-0 self-center typography-micro tabular-nums',
-        over ? 'text-[var(--status-error)]' : 'text-muted-foreground/70',
+        over ? 'text-[var(--status-error)]' : 'text-muted-foreground',
       )}
       aria-label={t('chat.goal.counter.aria')}
       title={t('chat.goal.counter.aria')}

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 
-import { AgentMemoryDisabledError, type AgentMemoryEntry } from '@/lib/agentMemoryApi';
+import type { AgentMemoryEntry } from '@/lib/agentMemoryApi';
 
 function entry(overrides: Partial<AgentMemoryEntry> = {}): AgentMemoryEntry {
   return {
@@ -33,19 +33,21 @@ let readImpl: () => Promise<MemoryReadResult>;
 let deleteImpl: () => Promise<void>;
 let updateImpl: (memoryId: string, patch: Record<string, unknown>) => Promise<AgentMemoryEntry>;
 let lastPatch: Record<string, unknown> | null = null;
+let lastDeletePath: string | null = null;
 
 mock.module('@/lib/agentMemoryApi', () => ({
-  AgentMemoryDisabledError,
   fetchAgentMemory: () => readImpl(),
-  deleteAgentMemory: () => deleteImpl(),
+  undoAgentMemoryDream: async () => undefined,
+  deleteAgentMemory: (target: { projectPath: string | null }) => {
+    lastDeletePath = target.projectPath;
+    return deleteImpl();
+  },
   updateAgentMemory: (
-    _scope: string,
-    _projectPath: string | null,
-    memoryId: string,
+    target: { memoryId: string },
     patch: Record<string, unknown>,
   ) => {
     lastPatch = patch;
-    return updateImpl(memoryId, patch);
+    return updateImpl(target.memoryId, patch);
   },
 }));
 
@@ -62,6 +64,7 @@ beforeEach(() => {
   deleteImpl = async () => undefined;
   updateImpl = async (memoryId, patch) => ({ ...entry({ id: memoryId }), ...patch });
   lastPatch = null;
+  lastDeletePath = null;
 });
 
 afterEach(() => {
@@ -122,18 +125,6 @@ describe('load', () => {
     expect(state.error).toBe('offline');
   });
 
-  test('a disabled feature clears the lists rather than reporting an error', async () => {
-    await useAgentMemoryStore.getState().load('/tmp/project');
-    readImpl = async () => { throw new AgentMemoryDisabledError(); };
-
-    await useAgentMemoryStore.getState().load('/tmp/project');
-
-    const state = useAgentMemoryStore.getState();
-    expect(state.disabled).toBe(true);
-    expect(state.global).toHaveLength(0);
-    expect(state.error).toBeNull();
-  });
-
   test('a partly failed read is recorded as failed, not as empty', async () => {
     readImpl = async () => ({ global: [], project: [], globalFailed: true, projectFailed: false });
 
@@ -161,6 +152,23 @@ describe('delete', () => {
 
     expect(ok).toBe(false);
     expect(useAgentMemoryStore.getState().project).toHaveLength(1);
+  });
+
+  test('a delete asked in one project goes there after the panel moved on', async () => {
+    await useAgentMemoryStore.getState().load('/tmp/project-a');
+    readImpl = async () => ({
+      global: [],
+      project: [entry({ id: 'b1', title: 'About project B' })],
+      globalFailed: false,
+      projectFailed: false,
+    });
+    await useAgentMemoryStore.getState().load('/tmp/project-b');
+
+    const ok = await useAgentMemoryStore.getState().deleteEntry('project', 'p1', '/tmp/project-a');
+
+    expect(ok).toBe(true);
+    expect(lastDeletePath).toBe('/tmp/project-a');
+    expect(useAgentMemoryStore.getState().project.map((item) => item.id)).toEqual(['b1']);
   });
 });
 
@@ -196,22 +204,9 @@ describe('user corrections', () => {
   });
 });
 
-describe('turning the feature off and on', () => {
-  test('a successful load clears the disabled flag', async () => {
-    readImpl = async () => { throw new AgentMemoryDisabledError(); };
-    await useAgentMemoryStore.getState().load('/tmp/project');
-    expect(useAgentMemoryStore.getState().disabled).toBe(true);
-
-    readImpl = async () => ({
-      global: [entry({ id: 'g1' })], project: [], globalFailed: false, projectFailed: false,
-    });
-    await useAgentMemoryStore.getState().load('/tmp/project');
-
-    expect(useAgentMemoryStore.getState().disabled).toBe(false);
-  });
-
+describe('reloading', () => {
   test('refresh re-reads the store the last load used', async () => {
-    readImpl = async () => { throw new AgentMemoryDisabledError(); };
+    readImpl = async () => { throw new Error('offline'); };
     await useAgentMemoryStore.getState().load('/tmp/project');
 
     let requestedPath: string | null = 'unset';
@@ -221,17 +216,14 @@ describe('turning the feature off and on', () => {
     };
     await useAgentMemoryStore.getState().refresh();
 
-    // The disabled answer must not lose the path, or refresh reads the wrong store.
+    // A failed load must not lose the path, or refresh reads the wrong store.
     expect(requestedPath).toBe('/tmp/project');
   });
 
-  test('a stale disabled answer cannot latch the feature off again', async () => {
-    // Re-enabling fires a load before the setting has finished being written,
-    // so the server truthfully answers "disabled" to a request that is already
-    // out of date by the time it lands.
+  test('a stale failed read cannot overwrite a newer load', async () => {
     const gate: { release?: () => void } = {};
     readImpl = () => new Promise((_resolve, reject) => {
-      gate.release = () => reject(new AgentMemoryDisabledError());
+      gate.release = () => reject(new Error('stale'));
     });
     const stale = useAgentMemoryStore.getState().load('/tmp/project');
 
@@ -243,7 +235,7 @@ describe('turning the feature off and on', () => {
     gate.release?.();
     await stale;
 
-    expect(useAgentMemoryStore.getState().disabled).toBe(false);
+    expect(useAgentMemoryStore.getState().error).toBeNull();
     expect(useAgentMemoryStore.getState().global).toHaveLength(1);
   });
 });

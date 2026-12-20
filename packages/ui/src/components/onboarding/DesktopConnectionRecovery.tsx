@@ -4,6 +4,7 @@ import { Icon } from "@/components/icon/Icon";
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { redactSensitiveUrl } from '@/lib/desktopHosts';
+import { openExternalUrl } from '@/lib/url';
 import {
   getDesktopRecoveryConfig,
   type RecoveryVariant,
@@ -20,6 +21,8 @@ export type DesktopConnectionRecoveryProps = {
   onUseRemote?: () => void;
   isRetrying?: boolean;
 };
+
+const FORK_RELEASES_URL = 'https://github.com/internetisalie/openchamber/releases';
 
 /** Maps iconKey from config to actual icon component */
 function getRecoveryIcon(iconKey: 'local' | 'remote'): React.ReactNode {
@@ -93,10 +96,24 @@ export function DesktopConnectionRecovery({
 
         {/* Action buttons */}
         <div className="flex flex-col gap-2">
+          {variant === 'remote-incompatible' && (
+            <>
+              <Button
+                onClick={() => void openExternalUrl(FORK_RELEASES_URL)}
+                className="w-full"
+              >
+                <Icon name="external-link" className="size-4" />
+                {t('updateDialog.manualInstall.openReleases')}
+              </Button>
+              <p className="typography-meta text-center text-muted-foreground">{t('updateDialog.manualInstall.description')}</p>
+            </>
+          )}
+
           {config.showRetry && onRetry && (
             <Button
               onClick={onRetry}
               disabled={isRetrying}
+              variant={variant === 'remote-incompatible' ? 'outline' : 'default'}
               className="w-full"
             >
               <Icon name="refresh" className={cn('h-4 w-4', isRetrying && 'animate-spin')} />

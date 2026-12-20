@@ -5,6 +5,7 @@ import { SETTINGS_REGISTRY_FIELDS, filterPersistableSettingsChanges, withoutSecr
 const fields: SettingsRegistryGateFields = {
   themeId: { scope: 'profile' },
   smallModelOverride: { scope: 'profile' },
+  smallModelVariant: { scope: 'profile' },
   hasDesktopSettings: { scope: 'instance', computed: true },
   sidebarWidth: { scope: 'device', local: true },
   windowBounds: { scope: 'instance', owner: 'desktop-shell' },
@@ -28,6 +29,14 @@ describe('withoutSecretSettings', () => {
 });
 
 describe('filterPersistableSettingsChanges', () => {
+  test('accepts archived-only retention in the shared instance settings', () => {
+    assert.equal(SETTINGS_REGISTRY_FIELDS.sessionRetentionOnlyArchived.scope, 'instance');
+    for (const sessionRetentionOnlyArchived of [true, false]) {
+      const settings = { sessionRetentionOnlyArchived, sessionRetentionAction: 'delete' };
+      assert.deepEqual(filterPersistableSettingsChanges(settings), settings);
+    }
+  });
+
   test('keeps stored shared fields and preserves their values as sent', () => {
     const result = filterPersistableSettingsChanges(
       { themeId: 'nord', smallModelOverride: '', unrelated: 1 },
@@ -57,10 +66,16 @@ describe('filterPersistableSettingsChanges', () => {
       themeId: 'nord',
       smallModelUseDefault: false,
       smallModelOverride: 'zen/gpt-5-nano',
+      smallModelVariant: 'high',
       gitProviderId: 'zen',
       gitModelId: 'gpt-5-nano',
     });
-    assert.deepEqual(result, { themeId: 'nord', smallModelUseDefault: false, smallModelOverride: 'zen/gpt-5-nano' });
+    assert.deepEqual(result, {
+      themeId: 'nord',
+      smallModelUseDefault: false,
+      smallModelOverride: 'zen/gpt-5-nano',
+      smallModelVariant: 'high',
+    });
 
     const computedKeys = Object.entries(SETTINGS_REGISTRY_FIELDS).filter(([, field]) => field.computed).map(([key]) => key);
     const localKeys = Object.entries(SETTINGS_REGISTRY_FIELDS).filter(([, field]) => field.local).map(([key]) => key);

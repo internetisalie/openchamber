@@ -1,9 +1,8 @@
 import React from 'react';
 import { getCurrentIntlLocale, useI18n } from '@/lib/i18n';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useDirectorySync, useSessionMessageRecords, useSyncDirectory, useSyncRuntime } from '@/sync/sync-context';
+import { buildSessionMessageRecordsSnapshot, useDirectoryStore, useDirectorySync, useSessionMessageRecords, useSyncDirectory, useSyncRuntime } from '@/sync/sync-context';
 import { normalizePath } from '@/lib/pathNormalization';
-import { useUIStore } from '@/stores/useUIStore';
 import {
   WorkStatusCollapsibleSection,
   WorkStatusRow,
@@ -15,6 +14,7 @@ import {
   formatTelemetryTokens,
   formatThroughputRate,
   getLatestCompletedTurnStats,
+  getPreviousCompletedTurnStats,
   type CompletedTurnStats,
 } from './telemetry';
 
@@ -23,15 +23,18 @@ type Props = {
   directory: string | null;
 };
 
+/** US dollars to three places, trailing zeros dropped. */
+const formatCost = (cost: number): string => `$${cost.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}`;
+
 /** One hover/focus target covers both the label and its value. */
 const TelemetryRow: React.FC<{ label: string; description: string; value: React.ReactNode }> = ({ label, description, value }) => (
-  <Tooltip delayDuration={750}>
+  <Tooltip delayDuration={300}>
     <TooltipTrigger asChild>
       <div tabIndex={0} className="min-w-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <WorkStatusRow label={label} value={value} />
       </div>
     </TooltipTrigger>
-    <TooltipContent side="left" sideOffset={8} className="max-w-[min(320px,calc(100vw-24px))] whitespace-normal break-words text-left">
+    <TooltipContent side="top" sideOffset={4} className="max-w-[min(320px,calc(100vw-24px))] whitespace-normal break-words text-start">
       <p className="font-medium">{label}</p>
       <p>{description}</p>
     </TooltipContent>
@@ -40,19 +43,18 @@ const TelemetryRow: React.FC<{ label: string; description: string; value: React.
 
 export const WorkStatusTelemetrySection: React.FC<Props> = ({ sessionId, directory }) => {
   const { t } = useI18n();
-  const expanded = useUIStore(
-    React.useCallback((state) => state.workStatusExpandedSections['telemetry'] ?? true, []),
-  );
   const { runtimeKey } = useSyncRuntime();
   const syncDirectory = useSyncDirectory();
+  const store = useDirectoryStore(directory ?? undefined);
   const scope = JSON.stringify([runtimeKey, normalizePath(directory ?? syncDirectory), sessionId]);
   const status = useDirectorySync(
     React.useCallback((state) => sessionId
-      ? state.session_status[sessionId]?.type ?? (state.sessionStatusReady ? 'idle' : 'unknown')
+      ? state.session_status[sessionId]?.type ?? (state.sessionStatusReady && !state.sessionStatusInvalidated?.[sessionId] ? 'idle' : 'unknown')
       : 'unknown', [sessionId]),
     directory ?? undefined,
   );
-  const eligibleForStats = Boolean(sessionId && expanded && status === 'idle');
+  // The collapsed header still needs the latest completed response speed.
+  const eligibleForStats = Boolean(sessionId && status === 'idle');
 
   const records = useSessionMessageRecords(
     sessionId ?? '',
@@ -70,14 +72,31 @@ export const WorkStatusTelemetrySection: React.FC<Props> = ({ sessionId, directo
   React.useEffect(() => {
     if (eligibleForStats) {
       setRetained({ scope, stats: computed });
-    } else {
-      setRetained((previous) => previous?.scope === scope && status !== 'unknown' ? previous : null);
+    } else if (status === 'unknown') {
+      setRetained(null);
+    } else if (retained?.scope !== scope) {
+      // A mid-run mount reads warm history once without subscribing to the stream.
+      const snapshot = buildSessionMessageRecordsSnapshot(store.getState(), sessionId ?? '');
+      setRetained({ scope, stats: getPreviousCompletedTurnStats(snapshot.list) });
     }
-  }, [scope, status, eligibleForStats, computed]);
+  }, [scope, status, eligibleForStats, computed, retained?.scope, store, sessionId]);
   const stats = eligibleForStats ? computed : status !== 'unknown' && retained?.scope === scope ? retained.stats : null;
-  const summary = stats && stats.responseTokensPerSecond !== null
-    ? formatThroughputRate(stats.responseTokensPerSecond)
-    : undefined;
+  const previousTurn = stats !== null && (stats.previousTurn || !eligibleForStats);
+  // The header line the folded section is read by, in the rows' own formats:
+  // time, plus one more figure so the line fits the card. A turn that cost
+  // something shows its cost; a free one (a subscription, a local model)
+  // shows its speed instead (maintainer, 2026-11-12).
+  const hasCost = stats !== null && stats.cost !== null && stats.cost > 0;
+  const figures = stats ? [
+    !hasCost && stats.responseTokensPerSecond !== null ? formatThroughputRate(stats.responseTokensPerSecond) : null,
+    stats.elapsedDurationMs !== null ? formatTelemetryDuration(stats.elapsedDurationMs) : null,
+    hasCost && stats.cost !== null ? formatCost(stats.cost) : null,
+  ].filter((figure): figure is string => figure !== null).join(' · ') : '';
+  const summary = previousTurn
+    ? figures
+      ? t('chat.workStatus.telemetry.previousTurnRate', { rate: figures })
+      : t('chat.workStatus.telemetry.previousTurn')
+    : figures || undefined;
 
   useReportWorkStatusPresence('telemetry', Boolean(sessionId));
 
@@ -89,7 +108,8 @@ export const WorkStatusTelemetrySection: React.FC<Props> = ({ sessionId, directo
       title={t('chat.workStatus.section.telemetry')}
       icon="bar-chart-2"
       summary={summary}
-      defaultExpanded
+      // Folded at rest: its summary carries the figures, and the rows took
+      // more height than the rest of the card. A user's own choice persists.
     >
       {stats ? (
         <>
@@ -105,6 +125,13 @@ export const WorkStatusTelemetrySection: React.FC<Props> = ({ sessionId, directo
               label={t('chat.workStatus.telemetry.speed')}
               description={t('chat.workStatus.telemetry.speedDescription')}
               value={<WorkStatusValue>{formatThroughputRate(stats.tokensPerSecond)}</WorkStatusValue>}
+            />
+          ) : null}
+          {stats.elapsedDurationMs !== null ? (
+            <TelemetryRow
+              label={t('chat.workStatus.telemetry.elapsed')}
+              description={t('chat.workStatus.telemetry.elapsedDescription')}
+              value={<WorkStatusValue>{formatTelemetryDuration(stats.elapsedDurationMs)}</WorkStatusValue>}
             />
           ) : null}
 
@@ -129,6 +156,14 @@ export const WorkStatusTelemetrySection: React.FC<Props> = ({ sessionId, directo
               label={t('chat.workStatus.telemetry.ttft')}
               description={t('chat.workStatus.telemetry.ttftDescription')}
               value={<WorkStatusValue>{formatTelemetryDuration(stats.avgTtftMs)}</WorkStatusValue>}
+            />
+          ) : null}
+
+          {stats.avgFirstOutputMs !== null ? (
+            <TelemetryRow
+              label={t('chat.workStatus.telemetry.firstOutput')}
+              description={t('chat.workStatus.telemetry.firstOutputDescription')}
+              value={<WorkStatusValue>{formatTelemetryDuration(stats.avgFirstOutputMs)}</WorkStatusValue>}
             />
           ) : null}
 
@@ -175,7 +210,7 @@ export const WorkStatusTelemetrySection: React.FC<Props> = ({ sessionId, directo
             <TelemetryRow
               label={t('chat.workStatus.telemetry.cost')}
               description={t('chat.workStatus.telemetry.costDescription')}
-              value={<WorkStatusValue tone="muted">{`$${stats.cost.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}`}</WorkStatusValue>}
+              value={<WorkStatusValue tone="muted">{formatCost(stats.cost)}</WorkStatusValue>}
             />
           ) : null}
         </>

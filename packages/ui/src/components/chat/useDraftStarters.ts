@@ -2,8 +2,10 @@ import React from 'react';
 import { arrayMove } from '@dnd-kit/sortable';
 import { useI18n } from '@/lib/i18n';
 import { useUIStore } from '@/stores/useUIStore';
-import { useCommandsStore } from '@/stores/useCommandsStore';
-import { useSkillsStore } from '@/stores/useSkillsStore';
+import { isCommandOfferedInComposer, selectCommandsForComposer, useCommandsStore } from '@/stores/useCommandsStore';
+import { selectAvailableSkillsForDirectory, useSkillsStore } from '@/stores/useSkillsStore';
+import { useEffectiveDirectory } from '@/hooks/useEffectiveDirectory';
+import { useComposerConfigDirectory } from '@/hooks/useComposerConfigDirectory';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { updateDesktopSettings } from '@/lib/persistence';
 import { getProjectDraftStarters, saveProjectDraftStarters, updateSharedProjectSetup, type ProjectDraftStarter } from '@/lib/openchamberConfig';
@@ -47,6 +49,7 @@ export type PinnableItem = {
 };
 
 const chipId = (group: StarterGroup, ref: DraftStarterRef): string => `${group}:${starterKey(ref)}`;
+const EMPTY_SKILLS: [] = [];
 
 export type UseDraftStartersResult = {
     global: ResolvedStarter[];
@@ -67,8 +70,12 @@ export function useDraftStarters(): UseDraftStartersResult {
     const { t } = useI18n();
     const isVSCode = React.useMemo(() => isVSCodeRuntime(), []);
     const globalRaw = useUIStore((s) => s.globalDraftStarters);
-    const commands = useCommandsStore((s) => s.commands);
-    const skills = useSkillsStore((s) => s.skills);
+    const target = useComposerConfigDirectory(useEffectiveDirectory());
+    const directory = target.status === 'resolved' ? target.directory : null;
+    const commands = useCommandsStore((s) => selectCommandsForComposer(s, target));
+    const skills = useSkillsStore((s) => target.status === 'pending'
+        ? EMPTY_SKILLS
+        : selectAvailableSkillsForDirectory(s, target.directory));
     const activeProjectId = useProjectsStore((s) => s.activeProjectId);
     const projects = useProjectsStore((s) => s.projects);
 
@@ -99,13 +106,14 @@ export function useDraftStarters(): UseDraftStartersResult {
         return () => { cancelled = true; };
         // Keyed on project id to avoid reloading when the memoized ref object
         // changes identity but still points at the same project.
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        // oxlint-disable-next-line react-hooks/exhaustive-deps
     }, [projectRef?.id]);
 
     const ensureLoaded = React.useCallback(() => {
-        void useCommandsStore.getState().loadCommands?.();
-        void useSkillsStore.getState().loadSkills?.();
-    }, []);
+        if (!directory) return;
+        void useCommandsStore.getState().loadCommands(directory);
+        void useSkillsStore.getState().loadSkills(directory);
+    }, [directory]);
 
     // Preload commands and skills on mount so that pinned command/skill starters
     // resolve immediately without requiring the user to open the add dialog first.
@@ -118,8 +126,13 @@ export function useDraftStarters(): UseDraftStartersResult {
     const commandNames = React.useMemo(() => new Set(commands.map((c) => c.name)), [commands]);
     const skillNames = React.useMemo(() => new Set(skills.map((s) => s.name)), [skills]);
 
+    // Only a managed OpenCode has this command, and only where extensions load:
+    // the phone too, where the agent builds it and Settings installs it.
+    const offersNewExtension = !isVSCode && commandNames.has('new-extension');
+
     const resolve = React.useCallback((ref: DraftStarterRef, group: StarterGroup, shared = false): ResolvedStarter | null => {
         if (isVSCode && ref.type === 'command' && (ref.name === 'craft-goal' || ref.name === 'schedule-task')) return null;
+        if (ref.type === 'command' && ref.name === 'new-extension' && !offersNewExtension) return null;
         const plain: DraftStarterRef = { type: ref.type, name: ref.name };
         if (ref.type === 'command') {
             const builtin = getBuiltInStarter(ref.name);
@@ -130,8 +143,8 @@ export function useDraftStarters(): UseDraftStartersResult {
             return { id: chipId(group, plain), ref: plain, group, label: normalizeStarterLabel(ref.name), icon: COMMAND_FALLBACK_ICON, submitText: `/${ref.name}`, shared };
         }
         if (!skillNames.has(ref.name)) return null;
-        return { id: chipId(group, plain), ref: plain, group, label: normalizeStarterLabel(ref.name), icon: SKILL_FALLBACK_ICON, submitText: `/${ref.name}`, shared };
-    }, [t, commandNames, skillNames, isVSCode]);
+        return { id: chipId(group, plain), ref: plain, group, label: normalizeStarterLabel(ref.name), icon: SKILL_FALLBACK_ICON, submitText: `$${ref.name}`, shared };
+    }, [t, commandNames, skillNames, isVSCode, offersNewExtension]);
 
     const globalRefs = React.useMemo<readonly DraftStarterRef[]>(
         () => globalRaw ?? DEFAULT_GLOBAL_STARTERS,
@@ -158,10 +171,11 @@ export function useDraftStarters(): UseDraftStartersResult {
         const items: PinnableItem[] = [];
         for (const b of BUILTIN_STARTERS) {
             if (isVSCode && (b.name === 'craft-goal' || b.name === 'schedule-task')) continue;
+            if (b.name === 'new-extension' && !offersNewExtension) continue;
             items.push({ type: 'command', name: b.name, label: t(b.labelKey), icon: b.icon, section: 'built-in', scope: 'user' });
         }
         for (const c of commands) {
-            if (c.isBuiltIn || c.source === 'skill' || getBuiltInStarter(c.name)) continue;
+            if (c.isBuiltIn || c.source === 'skill' || getBuiltInStarter(c.name) || !isCommandOfferedInComposer(c)) continue;
             items.push({ type: 'command', name: c.name, label: normalizeStarterLabel(c.name), icon: COMMAND_FALLBACK_ICON, section: 'command', scope: c.scope === 'project' ? 'project' : 'user' });
         }
         for (const sk of skills) {

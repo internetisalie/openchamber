@@ -5,7 +5,6 @@ import { Button } from '@/components/ui/button';
 import { useSessionAssistState } from '@/hooks/useSessionAssist';
 import { patchSessionMetadata } from '@/sync/session-actions';
 import { useI18n } from '@/lib/i18n';
-import { ComposerFloatingPanel } from './composer/ui/ComposerFloatingPanel';
 
 interface SessionSuggestionChipProps {
   sessionId: string | null;
@@ -18,9 +17,10 @@ interface SessionSuggestionChipProps {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-// A suggested follow-up docked above the composer, like the BTW panel.
-// Tapping it fills the composer (no auto-send); the X patches the
-// suggestion out of the session metadata so it stays dismissed everywhere.
+// A suggested follow-up rendered as the composer's own top row (inside the
+// box, and inside the mobile pill). Tapping it fills the composer (no
+// auto-send); the X patches the suggestion out of the session metadata so
+// it stays dismissed everywhere.
 export const SessionSuggestionChip: React.FC<SessionSuggestionChipProps> = React.memo(({ sessionId, directory, hidden, onApply }) => {
   const { suggestion } = useSessionAssistState(sessionId ?? '', directory);
   const { t } = useI18n();
@@ -49,8 +49,8 @@ export const SessionSuggestionChip: React.FC<SessionSuggestionChipProps> = React
     return null;
   }
 
-  return (
-    <ComposerFloatingPanel compact header={<>
+  const content = (
+    <>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -70,19 +70,29 @@ export const SessionSuggestionChip: React.FC<SessionSuggestionChipProps> = React
             {suggestion}
           </TooltipContent>
         </Tooltip>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          onClick={(event) => void handleDismiss(event)}
-          onMouseDown={(event) => event.preventDefault()}
-          aria-label={t('chat.suggestion.dismissAria')}
-          title={t('chat.suggestion.dismissAria')}
-          className="size-7 shrink-0 rounded-lg text-muted-foreground hover:!bg-transparent hover:text-foreground active:!bg-transparent"
-        >
-          <Icon name="close" className="size-4" />
-        </Button>
-    </>} />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={(event) => void handleDismiss(event)}
+              onMouseDown={(event) => event.preventDefault()}
+              aria-label={t('chat.suggestion.dismissAria')}
+              className="size-7 shrink-0 rounded-lg text-muted-foreground hover:!bg-transparent hover:text-foreground active:!bg-transparent"
+            >
+              <Icon name="close" className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="top" sideOffset={6}>{t('chat.suggestion.dismissAria')}</TooltipContent>
+        </Tooltip>
+    </>
+  );
+
+  return (
+    <div className="flex oc-composer-row items-center gap-1 border-b border-edge ps-3 pe-1.5">
+      {content}
+    </div>
   );
 });
 

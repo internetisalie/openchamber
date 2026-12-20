@@ -4,8 +4,10 @@
 // WS streams -> `ws` client to the loopback WebSocket endpoints.
 // The dispatcher NEVER injects credentials: tunneled requests authenticate
 // exactly like any remote client (bearer oc_client_* header, oc_url_token query).
-// Spec: .opencode/plans/private-relay/01-protocol-spec.md (Layer 3).
+// Spec: packages/web/server/lib/relay/DOCUMENTATION.md (Layer 3).
 
+import { Readable, pipeline } from 'node:stream';
+import { createGzip } from 'node:zlib';
 import { WebSocket } from 'ws';
 
 import {
@@ -34,7 +36,13 @@ const ALLOWED_WS_PATHS = new Set([
   '/api/dictation/ws',
   '/api/dev-tunnel',
 ]);
-export const isAllowedRelayWebSocketPath = (pathname) => ALLOWED_WS_PATHS.has(pathname);
+// Extension surfaces carry the extension id in the path, so they are matched
+// by shape rather than listed.
+const GUEST_SURFACE_WS_PATH = /^\/api\/guests\/[a-z][a-z0-9-]*\/surface\/ws$/;
+// The sockets of an isolated space carry the space id in the path: the same four sockets,
+// under `/api/spaces/<id>/`, matched by shape.
+const SPACE_WS_PATH = /^\/api\/spaces\/[0-9a-f]{12}\/(?:terminal\/ws|dev-tunnel|event\/ws|global\/event\/ws)$/;
+export const isAllowedRelayWebSocketPath = (pathname) => ALLOWED_WS_PATHS.has(pathname) || GUEST_SURFACE_WS_PATH.test(pathname) || SPACE_WS_PATH.test(pathname);
 
 // Hop-by-hop headers stripped from tunneled requests; `host` is set by fetch
 // to the loopback origin. content-length is dropped too because the body is
@@ -46,10 +54,36 @@ const STRIPPED_REQUEST_HEADERS = new Set([
   'upgrade',
   'host',
   'content-length',
+  'accept-encoding',
 ]);
 
+// A client that can gunzip asks for compressed bodies with this request
+// header, and a compressed body is marked with the response header. Names
+// mirror `TUNNEL_ACCEPT_ENCODING_HEADER` / `TUNNEL_CONTENT_ENCODING_HEADER` in
+// packages/ui/src/lib/relay/protocol.ts. Clients and hosts without them keep
+// sending plain bodies, so mixed versions interoperate.
+const TUNNEL_ACCEPT_ENCODING_HEADER = 'x-openchamber-tunnel-accept-encoding';
+const TUNNEL_CONTENT_ENCODING_HEADER = 'x-openchamber-tunnel-content-encoding';
+// Below this the gzip framing costs more than it saves (the server's own
+// compression middleware uses the same threshold).
+const COMPRESSION_MIN_BYTES = 1024;
+// Whole-body text formats only. Event streams are excluded: gzip holds bytes
+// back until its window fills, which would delay live events.
+const COMPRESSIBLE_CONTENT_TYPE = /^(?:application\/(?:json|[\w.+-]+\+json|javascript|xml|[\w.+-]+\+xml)|text\/(?!event-stream)[\w.+-]+|image\/svg\+xml)\s*(?:;|$)/i;
+
+const shouldCompressResponse = (request, method, response) => {
+  if (method === 'HEAD' || !response.body) return false;
+  const accepted = Object.entries(request.headers ?? {})
+    .find(([name]) => name.toLowerCase() === TUNNEL_ACCEPT_ENCODING_HEADER)?.[1];
+  if (accepted !== 'gzip') return false;
+  if (!COMPRESSIBLE_CONTENT_TYPE.test(response.headers.get('content-type') ?? '')) return false;
+  const length = Number(response.headers.get('content-length'));
+  return !(Number.isFinite(length) && length > 0 && length < COMPRESSION_MIN_BYTES);
+};
+
 // Response framing headers that no longer apply once the body crosses the
-// tunnel as HttpBody chunks (loopback fetch already decoded content-encoding).
+// tunnel as HttpBody chunks. Loopback asks for identity, and fetch decodes
+// anything encoded regardless; tunnel compression is marked separately.
 const STRIPPED_RESPONSE_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -64,10 +98,12 @@ const BACKPRESSURE_LIMIT_BYTES = 4 * 1024 * 1024;
 const BACKPRESSURE_POLL_MS = 20;
 
 // Bodies smaller than this are fully buffered before the loopback request is
-// sent, so a tunneled body that lost frames (relay reconnect, dropped HttpBody
-// frames) can never reach the loopback server as an empty/truncated chunked
+// sent, so a tunneled body that lost all its frames or its StreamEnd (relay
+// reconnect) never reaches the loopback server as an empty/unfinished chunked
 // body — the server rejects those with a bare 400, surfacing as the mobile
-// app's "Failed to send message (400)". Larger bodies stream live as before.
+// app's "Failed to send message (400)". Buffering cannot see a body that lost
+// only some of its frames: the consecutive frame counter in e2ee.js catches
+// that by failing the channel. Larger bodies stream live as before.
 const BODY_BUFFER_MAX_BYTES = 512 * 1024;
 // While the body is still being buffered, abort the stream if it never
 // completes, so a stalled tunnel converts into an ambiguous transport failure
@@ -169,11 +205,15 @@ export const createTunnelHost = ({ connectionId, getLocalPort, sendFrame, getBuf
     for (const [name, value] of Object.entries(rawHeaders)) {
       if (typeof name !== 'string' || typeof value !== 'string') continue;
       const lower = name.toLowerCase();
-      if (STRIPPED_REQUEST_HEADERS.has(lower)) continue;
+      if (STRIPPED_REQUEST_HEADERS.has(lower) || lower === TUNNEL_ACCEPT_ENCODING_HEADER) continue;
       if (/[\r\n]/.test(name) || /[\r\n]/.test(value)) continue;
       headers[lower] = value;
     }
     headers['x-openchamber-relay-connection'] = connectionId;
+    // Loopback fetch would decode a gzipped body anyway; asking for identity
+    // spares the server compressing what this host decompresses. Bodies are
+    // compressed once, for the tunnel, when the client accepts it.
+    headers['accept-encoding'] = 'identity';
     // Browser-generated Origin is not visible to the tunnel client. Present the
     // loopback origin being dialed and overwrite any client-supplied value.
     headers.origin = loopbackOrigin;
@@ -218,11 +258,21 @@ export const createTunnelHost = ({ connectionId, getLocalPort, sendFrame, getBuf
       await response.body?.cancel();
       return;
     }
+    const compress = shouldCompressResponse(request, method, response);
+    if (compress) responseHeaders[TUNNEL_CONTENT_ENCODING_HEADER] = 'gzip';
+    // A Node stream pipeline, not CompressionStream: Node's web-stream adapter
+    // behind CompressionStream throws an uncaught "Controller is already
+    // closed" when the reader cancels while gzip still emits, which every
+    // aborted compressed request did. Leaving the loop below destroys this
+    // pipeline and the loopback body with it.
+    const responseBody = compress
+      ? pipeline(Readable.fromWeb(response.body), createGzip(), () => {})
+      : response.body;
 
     try {
       await sendJson(TunnelFrameType.HttpResponse, streamId, { status: response.status, headers: responseHeaders });
-      if (response.body) {
-        for await (const chunk of response.body) {
+      if (responseBody) {
+        for await (const chunk of responseBody) {
           if (closed || stream.abort.signal.aborted) return;
           const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
           const pieces = chunkPayload(bytes, responseChunkBytes);
@@ -272,12 +322,13 @@ export const createTunnelHost = ({ connectionId, getLocalPort, sendFrame, getBuf
     }
 
     // Body-carrying request. Buffer the tunneled body frames and forward the
-    // COMPLETE body only once StreamEnd arrives. Forwarding a body that lost
-    // frames through the tunnel (relay reconnect, dropped HttpBody frames)
-    // reaches the loopback server as an empty/truncated chunked body, which it
-    // rejects with a bare 400 (empty response body) — the "Failed to send
-    // message (400)" seen from the mobile APK. Bodies above BODY_BUFFER_MAX_BYTES
-    // stream live so large uploads are not fully buffered.
+    // COMPLETE body only once StreamEnd arrives. Forwarding a body whose frames
+    // or StreamEnd never arrived (relay reconnect) reaches the loopback server
+    // as an empty/unfinished chunked body, which it rejects with a bare 400
+    // (empty response body) — the "Failed to send message (400)" seen from the
+    // mobile APK. Frames lost from the middle of a body are caught by the
+    // consecutive frame counter (e2ee.js), not here. Bodies above
+    // BODY_BUFFER_MAX_BYTES stream live so large uploads are not fully buffered.
     const buffered = [];
     let bufferedBytes = 0;
     let bodyFrameCount = 0;

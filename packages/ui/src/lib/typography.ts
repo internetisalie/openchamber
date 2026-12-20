@@ -2,9 +2,9 @@ export const SEMANTIC_TYPOGRAPHY = {
   markdown: '0.875rem',
   code: '0.75rem',
   uiHeader: '0.875rem',
-  uiLabel: '0.8125rem',
-  meta: '0.8125rem',
-  micro: '0.8125rem',
+  uiLabel: '0.84375rem',
+  meta: '0.78125rem',
+  micro: '0.75rem',
   /** Settings page / detail-pane title — larger than section headers */
   settingsPageTitle: '1.0625rem',
 } as const;
@@ -24,6 +24,22 @@ export type SemanticTypographyKey = keyof typeof SEMANTIC_TYPOGRAPHY;
 
 export function getTypographyVariable(key: SemanticTypographyKey): string {
   return `--text-${key.replace(/([A-Z])/g, '-$1').toLowerCase()}`;
+}
+
+/**
+ * Inline style that scales the semantic text sizes of one area (the chat) by
+ * `percent`, on top of the interface size the rem unit already carries.
+ * Undefined at 100%, so the area inherits the root sizes unchanged.
+ */
+export function getScaledTypographyStyle(
+  percent: number,
+  base: Record<SemanticTypographyKey, string> = SEMANTIC_TYPOGRAPHY,
+): Record<string, string> | undefined {
+  if (percent === 100) return undefined;
+  const scale = percent / 100;
+  // SAFETY: base is typed by SemanticTypographyKey, so its own keys are those keys.
+  const entries = Object.entries(base) as Array<[SemanticTypographyKey, string]>;
+  return Object.fromEntries(entries.map(([key, size]) => [getTypographyVariable(key), `calc(${size} * ${scale})`]));
 }
 
 export const typography = {

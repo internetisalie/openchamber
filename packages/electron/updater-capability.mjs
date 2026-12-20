@@ -1,35 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { FORK_UPDATE_ERROR } from '@openchamber/web/server/lib/fork-updates.js';
 
-export const assertUpdaterCapability = ({
-  platform = process.platform,
-  packaged,
-  appImagePath = process.env.APPIMAGE,
-  access = fs.accessSync,
-  stat = fs.statSync,
-} = {}) => {
-  if (platform !== 'linux' || !packaged) return;
-
-  if (!appImagePath) {
-    throw new Error(
-      'Updates require the packaged Linux AppImage. Start OpenChamber from its .AppImage file, not an extracted or repackaged copy.',
-    );
-  }
-  if (!path.isAbsolute(appImagePath)) {
-    throw new Error(`Updates require APPIMAGE to be an absolute path, got: ${appImagePath}`);
-  }
-
+export const readLinuxPackageType = (resourcesPath = process.resourcesPath) => {
   try {
-    if (!stat(appImagePath).isFile()) throw new Error('not a file');
+    return fs.readFileSync(path.join(resourcesPath, 'package-type'), 'utf8').trim();
   } catch {
-    throw new Error(`The running AppImage cannot be found at ${appImagePath}. Start OpenChamber from a valid .AppImage file.`);
+    return '';
   }
+};
 
-  try {
-    access(appImagePath, fs.constants.W_OK);
-  } catch {
-    throw new Error(
-      `The AppImage is not writable at ${appImagePath}. Move it to a writable location or grant write permission before updating.`,
-    );
-  }
+export const assertUpdaterCapability = () => {
+  throw new Error(FORK_UPDATE_ERROR);
 };

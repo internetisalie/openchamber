@@ -11,8 +11,26 @@ import {
   setRuntimeBearerToken,
   setRuntimeExtraHeaders,
 } from './runtime-auth';
+import { createRuntimeUrlResolver } from './runtime-url';
 
 describe('runtime auth headers', () => {
+  test('uninitialized runtime headers read preload, while explicit empty headers clear it', async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const auth: typeof import('./runtime-auth') = await import(`./runtime-auth.ts?uninitialized-headers=${Date.now()}`);
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: { __OPENCHAMBER_RUNTIME_HEADERS__: { 'X-Fixture-Startup': 'a' } },
+      });
+      expect(auth.getRuntimeExtraHeadersSync()).toEqual({ 'X-Fixture-Startup': 'a' });
+      auth.setRuntimeExtraHeaders({});
+      expect(auth.getRuntimeExtraHeadersSync()).toEqual({});
+    } finally {
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
   test('does not add authorization by default', async () => {
     clearRuntimeAuthCredentialProvider();
     const headers = await buildRuntimeAuthHeaders({ Accept: 'application/json' });
@@ -144,6 +162,30 @@ describe('runtime auth headers', () => {
       globalThis.fetch = previousFetch;
       clearRuntimeUrlAuthToken();
       setRuntimeExtraHeaders(null);
+      clearRuntimeAuthCredentialProvider();
+    }
+  });
+
+  test('keeps a fresh URL token when the server clock is behind this device', async () => {
+    const previousFetch = globalThis.fetch;
+    try {
+      clearRuntimeUrlAuthToken();
+      setRuntimeBearerToken('runtime-token');
+      // Server clock 90 s behind: its absolute expiry is already past here.
+      const mintFromSlowServerClock: typeof fetch = async () => Response.json({
+        token: 'fresh-url-token',
+        expiresAt: Date.now() - 30_000,
+        expiresIn: 60_000,
+      });
+      globalThis.fetch = mintFromSlowServerClock;
+
+      await refreshRuntimeUrlAuthToken('https://runtime.example');
+      const socketUrl = new URL(createRuntimeUrlResolver({ apiBaseUrl: 'https://runtime.example' }).websocket('/api/terminal/ws'));
+
+      expect(socketUrl.searchParams.get('oc_url_token')).toBe('fresh-url-token');
+    } finally {
+      globalThis.fetch = previousFetch;
+      clearRuntimeUrlAuthToken();
       clearRuntimeAuthCredentialProvider();
     }
   });

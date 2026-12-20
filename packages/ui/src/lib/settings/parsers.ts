@@ -12,7 +12,10 @@
 import { z, type ZodType } from 'zod';
 
 import type { ProjectEntry } from '@/lib/api/types';
+import { isCustomProviderIcon, type CustomProviderIcon } from '@/lib/customProviderIcons';
+import { customProviderLogoSchema, type CustomProviderLogo } from '@/lib/customProviderLogos';
 import { createProjectIdFromPath } from '@/lib/projectId';
+import { normalizePath } from '@/lib/pathNormalization';
 
 /**
  * `raw` is the whole untrusted document, for the few legacy keys whose value
@@ -126,6 +129,27 @@ export const parseStringRecordOfStringLists = fromSchema(
   stringListRecord.pipe(z.record(z.string(), z.array(z.string())).refine((record) => Object.keys(record).length > 0)),
 );
 
+export const parseCustomProviderIcons: SettingsParser<Record<string, CustomProviderIcon>> = (value) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const result: Record<string, CustomProviderIcon> = {};
+  for (const [providerID, icon] of Object.entries(value)) {
+    const normalizedProviderID = providerID.trim();
+    if (normalizedProviderID && isCustomProviderIcon(icon)) result[normalizedProviderID] = icon;
+  }
+  return result;
+};
+
+/** Provider ID -> uploaded logo metadata; malformed entries are dropped one by one. */
+export const parseCustomProviderLogos = fromSchema(looseObject.transform((record) => {
+  const result: Record<string, CustomProviderLogo> = {};
+  for (const [providerID, logo] of Object.entries(record)) {
+    const normalizedProviderID = providerID.trim();
+    const parsed = customProviderLogoSchema.safeParse(logo);
+    if (normalizedProviderID && parsed.success) result[normalizedProviderID] = parsed.data;
+  }
+  return result;
+}));
+
 const modelRefSchema = z.object({
   providerID: nonEmptyTrimmed,
   modelID: nonEmptyTrimmed,
@@ -157,6 +181,23 @@ export const parseRecentEfforts = fromSchema(
       if (!parsed.success) continue;
       const unique = Array.from(new Set(parsed.data.map(String)));
       if (unique.length > 0) result[key] = unique.slice(0, 5);
+    }
+    return result;
+  }).refine((record) => Object.keys(record).length > 0),
+);
+
+export const parseLastUsedEfforts = fromSchema(
+  looseObject.transform((record) => {
+    const result: Record<string, string | null> = {};
+    for (const [key, effort] of Object.entries(record)) {
+      const normalizedKey = key.trim();
+      if (!normalizedKey) continue;
+      if (effort === null) {
+        result[normalizedKey] = null;
+        continue;
+      }
+      const parsed = nonEmptyTrimmed.safeParse(effort);
+      if (parsed.success) result[normalizedKey] = parsed.data;
     }
     return result;
   }).refine((record) => Object.keys(record).length > 0),
@@ -313,6 +354,7 @@ const nonNegativeFinite = finiteNumber.nonnegative();
 const projectEntrySchema = z.object({
   path: nonEmptyTrimmed,
   label: nonEmptyTrimmed.optional().catch(undefined),
+  labelSource: z.enum(['auto', 'manual']).optional().catch(undefined),
   icon: nonEmptyTrimmed.optional().catch(undefined),
   iconImage: z.union([
     z.null(),
@@ -330,6 +372,13 @@ const projectEntrySchema = z.object({
   addedAt: nonNegativeFinite.optional().catch(undefined),
   lastOpenedAt: nonNegativeFinite.optional().catch(undefined),
   sidebarCollapsed: z.boolean().optional().catch(undefined),
+  // Per-project model defaults. Leaving them out of the schema stripped them
+  // from every settings response, so the store saw a different project list
+  // after each save and replaced it, which reset the rename form mid-typing
+  // and dropped the defaults themselves (#3552).
+  defaultModel: nonEmptyTrimmed.optional().catch(undefined),
+  defaultAgent: nonEmptyTrimmed.optional().catch(undefined),
+  defaultVariant: nonEmptyTrimmed.optional().catch(undefined),
 });
 
 export const parseProjects = fromSchema(
@@ -340,8 +389,7 @@ export const parseProjects = fromSchema(
     for (const entry of entries) {
       const parsed = projectEntrySchema.safeParse(entry);
       if (!parsed.success) continue;
-      const rawPath = parsed.data.path;
-      const normalizedPath = rawPath === '/' ? rawPath : rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
+      const normalizedPath = normalizePath(parsed.data.path);
       if (!normalizedPath) continue;
       const id = createProjectIdFromPath(normalizedPath);
       if (!id || seenIds.has(id) || seenPaths.has(normalizedPath)) continue;
@@ -350,12 +398,16 @@ export const parseProjects = fromSchema(
 
       const project: ProjectEntry = { id, path: normalizedPath };
       if (parsed.data.label) project.label = parsed.data.label;
+      if (parsed.data.label && parsed.data.labelSource) project.labelSource = parsed.data.labelSource;
       if (parsed.data.icon) project.icon = parsed.data.icon;
       if (parsed.data.iconImage !== undefined) project.iconImage = parsed.data.iconImage;
       if (parsed.data.color) project.color = parsed.data.color;
       if (parsed.data.iconBackground !== undefined) project.iconBackground = parsed.data.iconBackground;
       if (parsed.data.addedAt !== undefined) project.addedAt = parsed.data.addedAt;
       if (parsed.data.lastOpenedAt !== undefined) project.lastOpenedAt = parsed.data.lastOpenedAt;
+      if (parsed.data.defaultModel) project.defaultModel = parsed.data.defaultModel;
+      if (parsed.data.defaultAgent) project.defaultAgent = parsed.data.defaultAgent;
+      if (parsed.data.defaultVariant) project.defaultVariant = parsed.data.defaultVariant;
       if (parsed.data.sidebarCollapsed !== undefined) project.sidebarCollapsed = parsed.data.sidebarCollapsed;
       result.push(project);
     }
@@ -373,6 +425,30 @@ export const parseFollowUpBehavior: SettingsParser<'steer' | 'queue'> = (value, 
   const legacy = z.boolean().safeParse(raw.queueModeEnabled);
   if (!legacy.success) return undefined;
   return legacy.data ? 'queue' : 'steer';
+};
+
+const chatWidthSchema = z.enum(['default', 'wider', 'full']);
+
+/** Legacy `wideChatLayoutEnabled` → `chatWidth`: the old wide layout is today's Full. */
+export const parseChatWidth: SettingsParser<'default' | 'wider' | 'full'> = (value, raw) => {
+  const direct = chatWidthSchema.safeParse(value);
+  if (direct.success) return direct.data;
+  const legacy = z.boolean().safeParse(raw.wideChatLayoutEnabled);
+  if (!legacy.success) return undefined;
+  return legacy.data ? 'full' : 'default';
+};
+
+const activityRenderModeSchema = trimmed.pipe(z.enum(['collapsed', 'summary']));
+
+/**
+ * The removed Sorted chat mode (`chatRenderMode: 'sorted'`) showed only the
+ * answers with the work folded away; Collapsed is its closest match, so it
+ * wins over a stored mode until the user picks one (which retires the key).
+ */
+export const parseActivityRenderMode: SettingsParser<'collapsed' | 'summary'> = (value, raw) => {
+  if (raw.chatRenderMode === 'sorted') return 'collapsed';
+  const direct = activityRenderModeSchema.safeParse(value);
+  return direct.success ? direct.data : undefined;
 };
 
 /** Legacy provider names: 'server' was the OpenAI-compatible endpoint; 'browser'/'wasm' the local one. */

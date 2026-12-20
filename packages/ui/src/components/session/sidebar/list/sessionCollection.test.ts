@@ -1,65 +1,60 @@
 import { ensureChatsRootDirectory } from '@/lib/chatDirectories';
 import { opencodeClient } from '@/lib/opencode/client';
 import { describe, expect, test } from 'bun:test';
-import type { Session } from '@opencode-ai/sdk/v2';
-import type { Event } from '@opencode-ai/sdk/v2/client';
-import React, { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
-import { deriveRecentSessions } from '../recent/activitySections';
-import { applyGlobalSessionStatusEvent, replaceGlobalSessionStatusById } from '@/sync/global-session-status';
+import type { Session } from '@/lib/opencode/model';
 import {
+  buildActiveSessionNode,
   buildSidebarSessionProjection,
   getDescendantIds,
   partitionSidebarSessions,
   projectSidebarActiveSessions,
   projectSidebarCollection,
-  useRecentSessionCollection,
 } from './sessionCollection';
 
-const installMinimalDom = () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
-  const setGlobal = (name: string, value: unknown) => {
-    descriptors.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-  };
-  class ElementStub {}
-  const documentStub: Record<string, unknown> = {
-    nodeType: 9, defaultView: globalThis, activeElement: null,
-    addEventListener: () => undefined, removeEventListener: () => undefined,
-  };
-  const container = {
-    nodeType: 1, tagName: 'DIV', nodeName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml', ownerDocument: documentStub,
-    addEventListener: () => undefined, removeEventListener: () => undefined,
-  };
-  documentStub.documentElement = container;
-  documentStub.body = container;
-  setGlobal('document', documentStub);
-  setGlobal('window', globalThis);
-  setGlobal('Element', ElementStub);
-  setGlobal('HTMLElement', ElementStub);
-  setGlobal('HTMLIFrameElement', ElementStub);
-  setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  return {
-    container: container as unknown as Element,
-    restore: () => {
-      for (const [name, descriptor] of descriptors) {
-        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-        else Reflect.deleteProperty(globalThis, name);
-      }
-    },
-  };
-};
-
-const session = (id: string, directory: string | null): Session => {
+const session = (id: string, directory: string | null, projectID = 'project'): Session => {
   // SAFETY: Sidebar projection reads only id, directory, and time from session fixtures.
   return {
     id,
     directory,
+    projectID,
     time: { created: 1, updated: 1 },
   } as Session;
 };
 
+const managedChatSession = (id: string): Session => ({
+  id,
+  projectID: 'global',
+  directory: `/home/.config/openchamber/chats/2026-08-24/${id}`,
+  title: 'Managed chat',
+  time: { created: 1, updated: 1 },
+  cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+});
+
 describe('projectSidebarActiveSessions', () => {
+  test('admits project descendants but not sibling prefixes or differently cased host paths', () => {
+    expect(projectSidebarActiveSessions({
+      globalActiveSessions: [session('child', '/Kept/subdir'), session('sibling', '/Kept-other'), session('case', '/kept')],
+      liveSessions: [], knownDirectories: new Set(['/Kept']), isVSCode: false,
+    }).map(entry => entry.id)).toEqual(['child']);
+  });
+  test('keeps case-insensitive membership local to projection without rewriting request paths', () => {
+    const knownDirectories = new Set(['/Users/Developer/Project']);
+    const input = {
+      globalActiveSessions: [session('known', '/users/developer/project'), session('unknown', '/other')],
+      liveSessions: [],
+      knownDirectories,
+      isVSCode: true,
+    };
+    expect(projectSidebarActiveSessions(input).map((entry) => entry.id)).toEqual(['known']);
+    expect(buildSidebarSessionProjection({
+      ...input,
+      pinnedSessionIds: new Set(),
+      sessionOrderRanks: new Map(),
+    }).projectSessions.map((entry) => entry.id)).toEqual(['known']);
+    expect([...knownDirectories]).toEqual(['/Users/Developer/Project']);
+  });
+
   test('keeps global precedence and order, then appends missing live sessions', () => {
     const global = [session('global-b', '/workspace/b'), session('global-a', '/workspace/a')];
     const live = [session('global-a', '/workspace/a'), session('live-c', '/workspace/c')];
@@ -83,7 +78,7 @@ describe('projectSidebarActiveSessions', () => {
     }).map((entry) => entry.id)).toEqual(['known']);
   });
 
-  test('allows missing or unknown directories for web when no directories are known', () => {
+  test('hides missing or unknown directories for web when no projects are registered', () => {
     const sessions = [session('unknown', '/workspace/unknown'), session('empty', null)];
 
     expect(projectSidebarActiveSessions({
@@ -91,10 +86,22 @@ describe('projectSidebarActiveSessions', () => {
       liveSessions: [],
       knownDirectories: new Set(),
       isVSCode: false,
-    }).map((entry) => entry.id)).toEqual(['unknown', 'empty']);
+    }).map((entry) => entry.id)).toEqual([]);
   });
 
-  test('keeps archived sessions despite directory filtering', () => {
+  test('hides unknown active full-app records without removing raw input records', () => {
+    const restored = { ...session('restored', '/deleted/worktrees/feature'), time: { created: 1, updated: 1 } };
+
+    expect(projectSidebarActiveSessions({
+      globalActiveSessions: [restored],
+      liveSessions: [],
+      knownDirectories: new Set(['/workspace/known']),
+      isVSCode: false,
+    }).map((entry) => entry.id)).toEqual([]);
+    expect(restored.id).toBe('restored');
+  });
+
+  test('hides archived sessions in unregistered directories too', () => {
     const archived = session('archived', '/workspace/unknown');
     archived.time.archived = 1;
 
@@ -103,7 +110,7 @@ describe('projectSidebarActiveSessions', () => {
       liveSessions: [],
       knownDirectories: new Set(['/workspace/known']),
       isVSCode: true,
-    }).map((entry) => entry.id)).toEqual(['archived']);
+    }).map((entry) => entry.id)).toEqual([]);
   });
 
   test('does not replace a filtered global record with a live duplicate', () => {
@@ -114,9 +121,106 @@ describe('projectSidebarActiveSessions', () => {
       isVSCode: true,
     })).toEqual([]);
   });
+
+  test('classifies authoritative global-project sessions outside configured project ownership', () => {
+    const global = session('global', '/workspace/known', 'global');
+    const regular = session('regular', '/workspace/known');
+
+    const partition = partitionSidebarSessions([global, regular], false, true);
+
+    expect(partition.globalSessions.map((entry) => entry.id)).toEqual(['global']);
+    expect(partition.projectSessions.map((entry) => entry.id)).toEqual(['regular']);
+    expect(projectSidebarActiveSessions({
+      globalActiveSessions: [global, regular],
+      liveSessions: [],
+      knownDirectories: new Set(['/workspace/known']),
+      isVSCode: false,
+    }).map((entry) => entry.id)).toEqual(['regular']);
+  });
+
+  test('keeps VS Code global-project records under existing workspace filtering', () => {
+    const known = session('known-global', '/workspace/known', 'global');
+    const unknown = session('unknown-global', '/workspace/unknown', 'global');
+
+    expect(partitionSidebarSessions([known], true)).toEqual({
+      projectSessions: [known],
+      chatSessions: [],
+      globalSessions: [],
+    });
+    expect(projectSidebarActiveSessions({
+      globalActiveSessions: [known, unknown],
+      liveSessions: [],
+      knownDirectories: new Set(['/workspace/known']),
+      isVSCode: true,
+    }).map((entry) => entry.id)).toEqual(['known-global']);
+    expect(partitionSidebarSessions([known], false, false).projectSessions).toEqual([known]);
+  });
 });
 
 describe('projectSidebarCollection', () => {
+  test('uses shared Global admission for unregistered directories without admitting ordinary neighbors', () => {
+    const records = [session('global', '/outside', 'global'), session('ordinary', '/outside')];
+    const projection = buildSidebarSessionProjection({
+      globalActiveSessions: records, liveSessions: [], knownDirectories: new Set(), isVSCode: false,
+      admissionScope: 'full-app', pinnedSessionIds: new Set(), sessionOrderRanks: new Map(),
+    });
+    expect(projection.globalSessions.map((entry) => entry.id)).toEqual(['global']);
+    expect(projection.orderedSessions.map((entry) => entry.id)).toEqual(['global']);
+    expect(projection.projectSessions).toEqual([]);
+    expect(projection.sessionById.has('ordinary')).toBe(true);
+    expect(records).toHaveLength(2);
+  });
+
+  test('Capacitor keeps known-root project sessions and Chats without a hosted Global group', () => {
+    const projection = buildSidebarSessionProjection({
+      globalActiveSessions: [session('known-global', '/workspace', 'global'), session('outside-global', '/outside', 'global'), managedChatSession('chat')],
+      liveSessions: [], knownDirectories: new Set(['/workspace']), isVSCode: false,
+      admissionScope: 'capacitor', pinnedSessionIds: new Set(), sessionOrderRanks: new Map(),
+    });
+    expect(projection.globalSessions).toEqual([]);
+    expect(projection.projectSessions.map((entry) => entry.id)).toEqual(['known-global']);
+    expect(projection.chatSessions.map((entry) => entry.id)).toEqual(['chat']);
+    expect(projection.orderedSessions.some((entry) => entry.id === 'outside-global')).toBe(false);
+  });
+
+  test('retains authoritative secondary workspace roots while keeping unregistered siblings hidden', () => {
+    const projection = buildSidebarSessionProjection({
+      globalActiveSessions: [session('secondary', '/secondary/ai'), session('sibling', '/secondary-other')],
+      liveSessions: [], knownDirectories: new Set(['/workspace', '/secondary']), isVSCode: false,
+      pinnedSessionIds: new Set(), sessionOrderRanks: new Map(),
+    });
+    expect(projection.projectSessions.map((entry) => entry.id)).toEqual(['secondary']);
+  });
+
+  test('same-ID authoritative identity changes update Global visibility outside known roots', () => {
+    const input = { liveSessions: [], knownDirectories: new Set<string>(), isVSCode: false,
+      pinnedSessionIds: new Set<string>(), sessionOrderRanks: new Map<string, number>() };
+    const before = buildSidebarSessionProjection({ ...input, globalActiveSessions: [session('same', '/outside', 'global')] });
+    const after = buildSidebarSessionProjection({ ...input, globalActiveSessions: [session('same', '/outside', 'ordinary')] });
+    expect(before.globalSessions.map((entry) => entry.id)).toEqual(['same']);
+    expect(after.globalSessions).toEqual([]);
+    expect(after.orderedSessions).toEqual([]);
+    expect(after.sessionById.get('same')?.projectID).toBe('ordinary');
+  });
+
+  test('an empty VS Code window keeps managed Chats and excludes unregistered Global records', () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { __VSCODE_CONFIG__: { workspaceFolders: [] } } });
+    try {
+      const projection = buildSidebarSessionProjection({
+        globalActiveSessions: [managedChatSession('empty-chat'), session('global-outside', '/outside', 'global')],
+        liveSessions: [], knownDirectories: new Set(), isVSCode: true,
+        pinnedSessionIds: new Set(), sessionOrderRanks: new Map(),
+      });
+      expect(projection.chatSessions.map((entry) => entry.id)).toEqual(['empty-chat']);
+      expect(projection.globalSessions).toEqual([]);
+      expect(projection.projectSessions).toEqual([]);
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
   test('returns the same structural projection for unchanged inputs without module caching', () => {
     const globalActiveSessions = [session('a', '/workspace/a'), session('b', '/workspace/b')];
     const input = {
@@ -150,49 +254,48 @@ describe('projectSidebarCollection', () => {
     expect(after.map((entry) => entry.id)).toEqual(['a', 'b']);
   });
 
-  test('keeps project membership independent from Recent active membership', () => {
-    const input = {
-      globalActiveSessions: [session('old-root', '/workspace/a')],
-      liveSessions: [],
-      knownDirectories: new Set(['/workspace/a']),
-      isVSCode: false,
-    };
-    const projectBefore = projectSidebarCollection(input);
-    const recentBefore = deriveRecentSessions(projectBefore, new Set(), 200_000_000);
-    const projectAfter = projectSidebarCollection(input);
-    const recentAfter = deriveRecentSessions(projectAfter, new Set(['old-root']), 200_000_000);
-
-    expect(projectAfter).toEqual(projectBefore);
-    expect(recentBefore).toEqual([]);
-    expect(recentAfter.map((entry) => entry.id)).toEqual(['old-root']);
-  });
-
-  test('keeps managed Chats in a dedicated projection and out of project and Recent ownership', () => {
-    const managed = session('managed', '/home/.config/openchamber/chats/2026-08-24/session-managed');
+  test('keeps a global-project managed Chat in Chats without duplicating it into Global or projects', () => {
+    const managed = managedChatSession('session-managed');
     const project = session('project', '/workspace/a');
-    const projects = projectSidebarCollection({
+    const projection = buildSidebarSessionProjection({
       globalActiveSessions: [managed, project],
       liveSessions: [],
       knownDirectories: new Set(['/workspace/a']),
       isVSCode: false,
+      pinnedSessionIds: new Set(),
+      sessionOrderRanks: new Map(),
     });
 
-    expect(projects.map((entry) => entry.id)).toEqual(['project']);
-    expect(partitionSidebarSessions([managed, project], false).chatSessions.map((entry) => entry.id)).toEqual(['managed']);
-    expect(deriveRecentSessions(projects, new Set(['managed', 'project']), 200_000_000)
-      .map((entry) => entry.id)).toEqual(['project']);
+    expect(projection.chatSessions.map((entry) => entry.id)).toEqual(['session-managed']);
+    expect(projection.globalSessions).toEqual([]);
+    expect(projection.projectSessions.map((entry) => entry.id)).toEqual(['project']);
+    expect(projection.orderedSessions.map((entry) => entry.id).sort()).toEqual(['project', 'session-managed']);
+    expect(new Set(projection.orderedSessions.map((entry) => entry.id)).size).toBe(2);
   });
 
   test('keeps managed Chats out of the VS Code sidebar', () => {
-    const managed = session('managed', '/home/.config/openchamber/chats/2026-08-24/session-managed');
+    const managed = managedChatSession('session-managed');
 
-    expect(partitionSidebarSessions([managed], true)).toEqual({ projectSessions: [], chatSessions: [] });
+    expect(partitionSidebarSessions([managed], true)).toEqual({ projectSessions: [], chatSessions: [], globalSessions: [] });
     expect(projectSidebarCollection({
       globalActiveSessions: [managed],
       liveSessions: [],
       knownDirectories: new Set(),
       isVSCode: true,
     })).toEqual([]);
+  });
+
+  test('keeps a canonical managed chat visible when the server root uses different home casing', () => {
+    const managed = session('canonical-chat', '/HOME/.config/openchamber/chats/day/session-a');
+    const project = session('project', '/workspace/a');
+    const projection = buildSidebarSessionProjection({
+      globalActiveSessions: [managed, project], liveSessions: [],
+      knownDirectories: new Set(['/workspace/a']), isVSCode: false,
+      pinnedSessionIds: new Set(), sessionOrderRanks: new Map(),
+    });
+    expect(projection.chatSessions.map(entry => entry.id)).toEqual(['canonical-chat']);
+    expect(projection.projectSessions.map(entry => entry.id)).toEqual(['project']);
+    expect(projection.orderedSessions.map(entry => entry.id)).toContain('canonical-chat');
   });
 
   test('excludes a /btw fork before project ownership and restores it when the marker is removed', () => {
@@ -215,6 +318,29 @@ describe('projectSidebarCollection', () => {
       metadata: { openchamber: {} },
     };
     expect(partitionSidebarSessions([promoted], false).chatSessions.map((entry) => entry.id)).toEqual(['fork']);
+  });
+
+  test('keeps workflow agents in the hierarchy, where their requests count for the parent', () => {
+    const parent = { ...session('parent', '/workspace/a'), time: { created: 1, updated: 1 } };
+    const subagent = { ...session('subagent', '/workspace/a'), parentID: 'parent', time: { created: 2, updated: 2 } };
+    const agent = {
+      ...session('workflow-agent', '/workspace/a'),
+      parentID: 'parent',
+      time: { created: 3, updated: 3 },
+      metadata: { openchamber: { kind: 'workflow-agent' } },
+    };
+
+    const projection = buildSidebarSessionProjection({
+      globalActiveSessions: [parent, subagent, agent],
+      liveSessions: [],
+      knownDirectories: new Set(['/workspace/a']),
+      isVSCode: false,
+      pinnedSessionIds: new Set(),
+      sessionOrderRanks: new Map(),
+    });
+
+    // Their rows are left out where rows are listed (`listedChildren`).
+    expect(projection.childrenMap.get('parent')?.map((entry) => entry.id).sort()).toEqual(['subagent', 'workflow-agent']);
   });
 
   test('keeps a ranked managed root and its active child in the Chats hierarchy', () => {
@@ -241,66 +367,60 @@ describe('projectSidebarCollection', () => {
     expect(projection.childrenMap.get('managed-root')?.map((entry) => entry.id)).toEqual(['managed-child']);
   });
 
-});
-
-describe('useRecentSessionCollection', () => {
-  test('updates mounted Recent membership when global active status changes', async () => {
-    const dom = installMinimalDom();
-    const root: Root = createRoot(dom.container);
-    const oldSession = { ...session('old-root', '/workspace/a'), time: { created: 1, updated: 1 } };
-    let renderedIds: string[] = [];
-    let renderCount = 0;
-    let timeReadCount = 0;
-    Object.defineProperty(oldSession, 'time', {
-      get: () => {
-        timeReadCount += 1;
-        return { created: 1, updated: 1 };
-      },
-    });
-    timeReadCount = 0;
-    const Harness = () => {
-      renderCount += 1;
-      const recent = useRecentSessionCollection({
-        enabled: true,
-        isVSCode: false,
-        pinnedSessionIds: new Set(),
-        sessionOrderRanks: new Map(),
-        sessions: [oldSession],
-      });
-      renderedIds = recent.map((entry) => entry.id);
-      return null;
+  test('keeps Global hierarchy ordered and out of project projections', () => {
+    const globalRoot = { ...session('global-root', '/outside/root', 'global'), time: { created: 3, updated: 3 } };
+    const globalChild = {
+      ...session('global-child', '/outside/child', 'global'),
+      parentID: 'global-root',
+      time: { created: 2, updated: 2 },
     };
+    const globalGrandchild = {
+      ...session('global-grandchild', '/outside/grandchild', 'global'),
+      parentID: 'global-child',
+      time: { created: 1, updated: 1 },
+    };
+    const projectRoot = { ...session('project-root', '/workspace/a'), time: { created: 4, updated: 4 } };
 
-    try {
-      replaceGlobalSessionStatusById(new Map());
-      await act(async () => root.render(React.createElement(Harness)));
-      expect(renderedIds).toEqual([]);
+    const projection = buildSidebarSessionProjection({
+      globalActiveSessions: [globalGrandchild, projectRoot, globalChild, globalRoot],
+      liveSessions: [],
+      knownDirectories: new Set(['/workspace/a']),
+      isVSCode: false,
+      pinnedSessionIds: new Set(),
+      sessionOrderRanks: new Map(),
+    });
 
-      await act(async () => {
-        // SAFETY: This fixture matches the SDK event shape consumed by the status event reducer.
-        applyGlobalSessionStatusEvent('/workspace/a', {
-          type: 'session.status',
-          properties: { sessionID: 'old-root', status: { type: 'busy' } },
-        } as Event);
-      });
-      expect(renderedIds).toEqual(['old-root']);
-      const activeRenderCount = renderCount;
-      const activeDeriveOperationCount = timeReadCount;
+    expect(projection.globalSessions.map((entry) => entry.id)).toEqual([
+      'global-root',
+      'global-child',
+      'global-grandchild',
+    ]);
+    expect(projection.childrenMap.get('global-root')?.map((entry) => entry.id)).toEqual(['global-child']);
+    expect(projection.childrenMap.get('global-child')?.map((entry) => entry.id)).toEqual(['global-grandchild']);
+    expect(projection.projectSessions.map((entry) => entry.id)).toEqual(['project-root']);
+  });
 
-      await act(async () => {
-        // SAFETY: This fixture matches the SDK event shape consumed by the status event reducer.
-        applyGlobalSessionStatusEvent('/other-workspace', {
-          type: 'session.status',
-          properties: { sessionID: 'old-root', status: { type: 'retry', attempt: 2, message: 'waiting' } },
-        } as Event);
-      });
-      expect(renderCount).toBe(activeRenderCount);
-      expect(timeReadCount).toBe(activeDeriveOperationCount);
-    } finally {
-      await act(async () => root.unmount());
-      replaceGlobalSessionStatusById(new Map());
-      dom.restore();
-    }
+  test('moves a session from Global to configured project ownership after authoritative migration', () => {
+    const input = {
+      liveSessions: [],
+      knownDirectories: new Set(['/workspace/a']),
+      isVSCode: false,
+      pinnedSessionIds: new Set<string>(),
+      sessionOrderRanks: new Map<string, number>(),
+    };
+    const before = buildSidebarSessionProjection({
+      ...input,
+      globalActiveSessions: [session('migrating', '/workspace/a', 'global')],
+    });
+    const after = buildSidebarSessionProjection({
+      ...input,
+      globalActiveSessions: [session('migrating', '/workspace/a', 'project-a')],
+    });
+
+    expect(before.globalSessions.map((entry) => entry.id)).toEqual(['migrating']);
+    expect(before.projectSessions).toEqual([]);
+    expect(after.globalSessions).toEqual([]);
+    expect(after.projectSessions.map((entry) => entry.id)).toEqual(['migrating']);
   });
 
 });
@@ -334,7 +454,60 @@ describe('getDescendantIds', () => {
   });
 });
 
+describe('buildActiveSessionNode', () => {
+  const archived = (id: string): Session => ({ ...session(id, '/workspace'), time: { created: 1, updated: 1, archived: 2 } });
+
+  test('nests every active descendant so archive reaches grandchildren', () => {
+    const child = session('child', '/workspace');
+    const grandchild = session('grandchild', '/workspace');
+    const childrenMap = new Map([
+      ['root', [child]],
+      ['child', [grandchild]],
+    ]);
+
+    const node = buildActiveSessionNode(childrenMap, session('root', '/workspace'));
+
+    expect(node.children.map((entry) => entry.session.id)).toEqual(['child']);
+    expect(node.children[0]?.children.map((entry) => entry.session.id)).toEqual(['grandchild']);
+    expect(node.worktree).toBeNull();
+  });
+
+  test('cuts archived children at every depth', () => {
+    const activeChild = session('active-child', '/workspace');
+    const archivedChild = archived('archived-child');
+    const archivedGrandchild = archived('archived-grandchild');
+    const childrenMap = new Map([
+      ['root', [activeChild, archivedChild]],
+      ['active-child', [archivedGrandchild]],
+      ['archived-child', [session('hidden-leaf', '/workspace')]],
+    ]);
+
+    const node = buildActiveSessionNode(childrenMap, session('root', '/workspace'));
+
+    expect(node.children.map((entry) => entry.session.id)).toEqual(['active-child']);
+    expect(node.children[0]?.children).toEqual([]);
+  });
+
+  test('stops on a parent cycle', () => {
+    const a = session('a', '/workspace');
+    const root = session('root', '/workspace');
+    const childrenMap = new Map([
+      ['root', [a]],
+      ['a', [root]],
+    ]);
+
+    const node = buildActiveSessionNode(childrenMap, root);
+
+    expect(node.children.map((entry) => entry.session.id)).toEqual(['a']);
+    expect(node.children[0]?.children).toEqual([]);
+  });
+});
+
 const originalHomeInfo = opencodeClient.getFilesystemHomeInfo;
-opencodeClient.getFilesystemHomeInfo = async () => ({ home: '/home' });
+opencodeClient.getFilesystemHomeInfo = async () => ({
+  home: '/home',
+  canonicalChatsRoot: '/HOME/.config/openchamber/chats',
+  canonicalLegacyChatsRoot: '/HOME/.config/openchamber/chats',
+});
 await ensureChatsRootDirectory();
 opencodeClient.getFilesystemHomeInfo = originalHomeInfo;

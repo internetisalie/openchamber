@@ -1,9 +1,9 @@
 import React from 'react';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 import { usePwaManifestSync } from '@/hooks/usePwaManifestSync';
-import { useMessageQueueHoldSync } from '@/hooks/useMessageQueueHoldSync';
 import { useQueuedMessageAutoSend } from '@/hooks/useQueuedMessageAutoSend';
 import { useSessionAutoCleanup } from '@/hooks/useSessionAutoCleanup';
+import { useMergedWorktreeCleanup } from '@/hooks/useMergedWorktreeCleanup';
 import { useWindowControlsOverlayLayout } from '@/hooks/useWindowControlsOverlayLayout';
 import { setOptimisticRefs } from '@/sync/session-actions';
 import { markSessionViewed } from '@/sync/notification-store';
@@ -64,28 +64,30 @@ const MiniChatPresenceBridge: React.FC = () => {
   return null;
 };
 
-export function SyncRuntimeEffects({ embeddedBackgroundWorkEnabled }: {
-  embeddedBackgroundWorkEnabled: boolean;
+export function SyncRuntimeEffects({ backgroundWorkEnabled }: {
+  backgroundWorkEnabled: boolean;
 }) {
-  useSessionAutoCleanup(embeddedBackgroundWorkEnabled);
+  useSessionAutoCleanup({ enabled: backgroundWorkEnabled });
   // Web, desktop, and mobile hand the queue to the OpenChamber server, which
   // delivers it with or without a UI; only VS Code still sends from the UI.
-  useQueuedMessageAutoSend(embeddedBackgroundWorkEnabled && !isServerOwnedMessageQueue());
-  useMessageQueueHoldSync();
+  useQueuedMessageAutoSend(backgroundWorkEnabled && !isServerOwnedMessageQueue());
 
   return <SyncOptimisticBridge />;
 }
 
-export function SyncAppEffects({ embeddedBackgroundWorkEnabled }: {
-  embeddedBackgroundWorkEnabled: boolean;
+export function SyncAppEffects({ backgroundWorkEnabled }: {
+  backgroundWorkEnabled: boolean;
 }) {
   usePwaManifestSync();
   useWindowControlsOverlayLayout();
   useKeyboardShortcuts();
+  // The main window only: the mini chat sees neither what the main window has
+  // open nor its sidebar, and would archive a worktree open there.
+  useMergedWorktreeCleanup({ enabled: backgroundWorkEnabled });
 
   return (
     <>
-      <SyncRuntimeEffects embeddedBackgroundWorkEnabled={embeddedBackgroundWorkEnabled} />
+      <SyncRuntimeEffects backgroundWorkEnabled={backgroundWorkEnabled} />
       <MiniChatPresenceBridge />
     </>
   );

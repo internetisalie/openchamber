@@ -1,0 +1,24 @@
+{
+  "projectList": {
+    "status": 200,
+    "body": "{\"memories\":[{\"type\":\"preference\",\"topic\":\"general\",\"content\":\"Use tabs in this repo.\",\"createdAt\":\"2026-11-29T17:21:19.835Z\",\"updatedAt\":\"2026-11-29T17:21:19.835Z\",\"id\":\"mem_efa1e506-b95e-489f-b6ec-5dfb32c56f20\",\"title\":\"Prefers tabs\",\"scope\":\"project\"},{\"type\":\"decision\",\"topic\":\"db\",\"content\":\"We use Postgres.\",\"createdAt\":\"2026-11-29T17:21:19.836Z\",\"updatedAt\":\"2026-11-29T17:21:19.836Z\",\"tags\":[\"db\"],\"id\":\"mem_469301d0-aad8-42ba-909b-b6e4ba321561\",\"title\":\"Chose Postgres\",\"scope\":\"project\"}]}"
+  },
+  "globalList": {
+    "status": 200,
+    "body": "{\"memories\":[{\"type\":\"learning\",\"topic\":\"general\",\"content\":\"Keep answers short.\",\"createdAt\":\"2026-11-29T17:21:19.836Z\",\"updatedAt\":\"2026-11-29T17:21:19.836Z\",\"id\":\"mem_0d8889a1-9176-4bd8-877c-e6dffe711cb4\",\"title\":\"Answers briefly\",\"scope\":\"global\"}]}"
+  },
+  "patch": {
+    "status": 200,
+    "body": "{\"memory\":{\"type\":\"preference\",\"topic\":\"general\",\"content\":\"B\",\"createdAt\":\"2026-11-29T17:21:19.835Z\",\"updatedAt\":\"2026-11-29T17:21:19.839Z\",\"id\":\"mem_efa1e506-b95e-489f-b6ec-5dfb32c56f20\",\"title\":\"T\",\"scope\":\"project\"}}"
+  },
+  "missing": {
+    "status": 404,
+    "body": "{\"error\":\"Memory not found\"}"
+  },
+  "deleted": {
+    "status": 200,
+    "body": "{\"success\":true,\"id\":\"mem_0d8889a1-9176-4bd8-877c-e6dffe711cb4\",\"scope\":\"global\"}"
+  },
+  "firstId": "mem_efa1e506-b95e-489f-b6ec-5dfb32c56f20",
+  "globalId": "mem_0d8889a1-9176-4bd8-877c-e6dffe711cb4"
+}

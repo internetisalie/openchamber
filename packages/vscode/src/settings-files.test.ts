@@ -1,5 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {
   buildPreferencesFields,
   flattenPreferences,
@@ -101,7 +102,8 @@ describe('scope helpers', () => {
   });
 
   test('preferences.json sits beside settings.json', () => {
-    assert.equal(preferencesFilePathFor('/home/u/.config/openchamber/settings.json'), '/home/u/.config/openchamber/preferences.json');
+    const configDirectory = path.join(path.sep, 'home', 'u', '.config', 'openchamber');
+    assert.equal(preferencesFilePathFor(path.join(configDirectory, 'settings.json')), path.join(configDirectory, 'preferences.json'));
   });
 });
 
@@ -163,6 +165,18 @@ describe('per-surface keys', () => {
     const parsed = parsePreferencesDocument(serializePreferencesDocument(next));
     assert.ok(parsed.ok);
     assert.equal(flattenPreferences(parsed.fields, 'mobile')[perSurfaceKey], undefined);
+  });
+
+  test('a write whose view never held a per-surface key keeps the other surfaces\' values', () => {
+    assert.ok(perSurfaceKey && plainProfileKey);
+    const previous = { [perSurfaceKey]: { updatedAt: 0, surfaces: { desktop: { value: 'mine', updatedAt: 2 } } } };
+    const fromVscode = buildPreferencesFields(previous, { [plainProfileKey]: 'x' }, 9, { surface: 'vscode', changedKeys: [plainProfileKey] });
+    assert.deepEqual(fromVscode[perSurfaceKey], previous[perSurfaceKey]);
+    const fromBase = buildPreferencesFields(previous, { [plainProfileKey]: 'x' }, 9);
+    assert.deepEqual(fromBase[perSurfaceKey], previous[perSurfaceKey]);
+    // The writer saw its own value and left it out: that clears it.
+    const cleared = buildPreferencesFields(previous, { [plainProfileKey]: 'x' }, 9, { surface: 'desktop', changedKeys: [plainProfileKey] });
+    assert.equal(cleared[perSurfaceKey], undefined);
   });
 
   test('rejects an unknown surface in the file', () => {

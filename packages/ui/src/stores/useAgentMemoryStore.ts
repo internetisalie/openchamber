@@ -12,10 +12,11 @@
 import { create } from 'zustand';
 
 import {
-  AgentMemoryDisabledError,
   deleteAgentMemory,
   fetchAgentMemory,
+  undoAgentMemoryDream,
   updateAgentMemory,
+  type AgentMemoryDream,
   type AgentMemoryEntry,
   type AgentMemoryScope,
 } from '@/lib/agentMemoryApi';
@@ -33,6 +34,8 @@ interface AgentMemoryState {
   disabled: boolean;
   globalFailed: boolean;
   projectFailed: boolean;
+  /** The last dreaming pass of each scope, as the last load found it. */
+  dream: AgentMemoryDreams;
   error: string | null;
 
   /**
@@ -47,9 +50,23 @@ interface AgentMemoryState {
     memoryId: string,
     patch: { title?: string; body?: string },
   ) => Promise<boolean>;
-  deleteEntry: (scope: AgentMemoryScope, memoryId: string) => Promise<boolean>;
+  /**
+   * `projectPath` pins a project-scope delete to the project it was asked in;
+   * it defaults to the loaded one. A delete that lands after the panel moved
+   * to another project must not go to that project or touch its list.
+   */
+  deleteEntry: (scope: AgentMemoryScope, memoryId: string, projectPath?: string | null) => Promise<boolean>;
+  /**
+   * Undoes the last dreaming pass of a scope, then re-reads the store.
+   * `projectPath` pins a project-scope undo to the project it was asked in.
+   */
+  undoDream: (scope: AgentMemoryScope, projectPath: string | null) => Promise<boolean>;
   reset: () => void;
 }
+
+type AgentMemoryDreams = { global: AgentMemoryDream | null; project: AgentMemoryDream | null };
+
+const NO_DREAMS: AgentMemoryDreams = { global: null, project: null };
 
 const EMPTY_STATE = {
   global: [] as AgentMemoryEntry[],
@@ -60,6 +77,7 @@ const EMPTY_STATE = {
   disabled: false,
   globalFailed: false,
   projectFailed: false,
+  dream: NO_DREAMS,
   error: null as string | null,
   loadedAt: null as number | null,
 };
@@ -120,7 +138,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
     }
     const requestId = ++loadSequence;
     if (ownerChanged) {
-      set({ loading: true, projectPath, project: [], projectFailed: false });
+      set({ loading: true, projectPath, project: [], projectFailed: false, dream: { ...previous.dream, project: null } });
     } else {
       set({ loading: true, projectPath });
     }
@@ -134,6 +152,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
         projectPath,
         globalFailed: snapshot.globalFailed,
         projectFailed: snapshot.projectFailed,
+        dream: snapshot.dream,
         loading: false,
         loaded: true,
         loadedAt: Date.now(),
@@ -142,14 +161,6 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
       });
     } catch (error) {
       if (requestId !== loadSequence) return;
-      if (error instanceof AgentMemoryDisabledError) {
-        // Switched off is not a failure. Clearing the lists is right here and
-        // only here: with the feature off there is nothing for the user to act
-        // on, and the tab that would show them is gone too. The path is kept so
-        // a later refresh knows which store to re-read.
-        set({ ...EMPTY_STATE, projectPath, disabled: true, loaded: true });
-        return;
-      }
       // Whatever was loaded before stays. Only the error is new.
       set({
         loading: false,
@@ -167,7 +178,7 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
   saveEntry: async (scope, memoryId, patch) => enqueueWrite(async () => {
     const previous = listFor(get(), scope);
     try {
-      const saved = await updateAgentMemory(scope, get().projectPath, memoryId, patch);
+      const saved = await updateAgentMemory({ scope, projectPath: get().projectPath, memoryId }, patch);
       set(withList(scope, listFor(get(), scope).map((entry) => (entry.id === memoryId ? saved : entry))));
       return true;
     } catch (error) {
@@ -176,17 +187,30 @@ export const useAgentMemoryStore = create<AgentMemoryState>((set, get) => ({
     }
   }),
 
-  deleteEntry: async (scope, memoryId) => enqueueWrite(async () => {
+  deleteEntry: async (scope, memoryId, projectPath = get().projectPath) => enqueueWrite(async () => {
+    const ownsList = () => scope === 'global' || get().projectPath === projectPath;
     const previous = listFor(get(), scope);
-    set(withList(scope, previous.filter((entry) => entry.id !== memoryId)));
+    if (ownsList()) set(withList(scope, previous.filter((entry) => entry.id !== memoryId)));
 
     try {
-      await deleteAgentMemory(scope, get().projectPath, memoryId);
+      await deleteAgentMemory({ scope, projectPath, memoryId });
       return true;
     } catch (error) {
-      set({ ...withList(scope, previous), error: errorMessage(error, 'Failed to delete memory') });
+      if (ownsList()) set(withList(scope, previous));
+      set({ error: errorMessage(error, 'Failed to delete memory') });
       return false;
     }
+  }),
+
+  undoDream: async (scope, projectPath) => enqueueWrite(async () => {
+    try {
+      await undoAgentMemoryDream(scope, projectPath);
+    } catch (error) {
+      set({ error: errorMessage(error, 'Failed to undo the memory tidy-up') });
+      return false;
+    }
+    await get().refresh();
+    return true;
   }),
 
   reset: () => {

@@ -1,11 +1,14 @@
-import type { Message, Part } from '@opencode-ai/sdk/v2';
+import type { Message, Part, Session } from '@/lib/opencode/model';
+import { hasParts } from '@/lib/opencode/model';
 import { getRegisteredRuntimeAPIs } from '@/contexts/runtimeAPIRegistry';
 import { getCurrentIntlLocale } from '@/lib/i18n';
 import { isVSCodeRuntime, openDesktopPath, revealDesktopPath, saveDesktopMarkdownFile } from '@/lib/desktop';
 import { getRevealLabelKey } from '@/lib/utils';
-import { formatMessageText } from '@/lib/messages/messageMarkdown';
+import { readContextPart } from '@/lib/messages/contextParts';
+import { formatContextMessage, formatMessageText } from '@/lib/messages/messageMarkdown';
+import { normalizePath } from '@/lib/pathNormalization';
 
-type SessionMessageRecord = { info: Message; parts: Part[] };
+export type SessionMessageRecord = { info: Message; parts: Part[] };
 
 export type ChildSessionExport = {
   title: string;
@@ -13,6 +16,54 @@ export type ChildSessionExport = {
   records: SessionMessageRecord[];
   children: ChildSessionExport[];
 };
+
+type ChildSessionExportNode = {
+  session: Session;
+  children: readonly ChildSessionExportNode[];
+};
+
+type CollectChildSessionExportsArgs = {
+  children: readonly ChildSessionExportNode[];
+  fallbackDirectory: string | null;
+  loadRecords: (input: { directory: string; sessionID: string }) => Promise<SessionMessageRecord[] | null>;
+  untitledSubagentTitle: string;
+};
+
+export async function collectChildSessionExports({
+  children,
+  fallbackDirectory,
+  loadRecords,
+  untitledSubagentTitle,
+}: CollectChildSessionExportsArgs): Promise<{ children: ChildSessionExport[]; skipped: number }> {
+  const countSubtree = (node: ChildSessionExportNode): number => (
+    1 + node.children.reduce((count, child) => count + countSubtree(child), 0)
+  );
+  const collect = async (nodes: readonly ChildSessionExportNode[]): Promise<{ children: ChildSessionExport[]; skipped: number }> => {
+    const results: ChildSessionExport[] = [];
+    let skipped = 0;
+    for (const child of nodes) {
+      try {
+        const directory = normalizePath(child.session.directory) ?? fallbackDirectory;
+        if (!directory) throw new Error('Session directory is required for export');
+        const records = await loadRecords({ directory, sessionID: child.session.id });
+        if (!records) throw new Error('Session runtime changed during export');
+        const descendants = await collect(child.children);
+        skipped += descendants.skipped;
+        results.push({
+          title: child.session.title || untitledSubagentTitle,
+          agent: child.session.agent,
+          records,
+          children: descendants.children,
+        });
+      } catch {
+        skipped += countSubtree(child);
+      }
+    }
+    return { children: results, skipped };
+  };
+
+  return collect(children);
+}
 
 function formatTimestamp(timestamp: number | undefined): string {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) {
@@ -34,22 +85,26 @@ function formatTimestamp(timestamp: number | undefined): string {
 }
 
 function formatAssistantModel(record: SessionMessageRecord): string {
-  if (record.info.role === 'user') {
+  if (record.info.role !== 'assistant') {
     return '';
   }
 
-  const providerID = typeof record.info.providerID === 'string' ? record.info.providerID.trim() : '';
-  const modelID = typeof record.info.modelID === 'string' ? record.info.modelID.trim() : '';
+  const providerID = record.info.providerID.trim();
+  const modelID = record.info.modelID.trim();
+  const model = providerID && modelID ? `${providerID}/${modelID}` : (modelID || providerID);
 
-  if (providerID && modelID) {
-    return `${providerID}/${modelID}`;
+  // OpenCode records `default` when no level was picked; like the chat
+  // footer, the export names only a level the user chose.
+  const variant = record.info.variant?.trim();
+  if (!model || !variant || ['default', 'none'].includes(variant.toLowerCase())) {
+    return model;
   }
 
-  return modelID || providerID;
+  return `${model}, thinking: ${variant}`;
 }
 
 function formatMessageHeader(record: SessionMessageRecord): string {
-  const label = record.info.role === 'user' ? 'User' : 'Assistant';
+  const label = record.info.role === 'user' ? 'User' : record.info.role === 'synthetic' ? 'Context' : 'Assistant';
   const timestamp = formatTimestamp(record.info.time?.created);
   const assistantModel = formatAssistantModel(record);
   const details = timestamp && assistantModel
@@ -59,9 +114,30 @@ function formatMessageHeader(record: SessionMessageRecord): string {
   return details ? `**${label}**\n\n*${details}*` : `**${label}**`;
 }
 
+/**
+ * A message's text the way the Markdown export renders it. Guest message and
+ * session items carry the same text, so an extension sees what the export
+ * file would.
+ */
+export function formatMessageRecordText(record: SessionMessageRecord): string {
+  return formatMessageText(record.parts, { user: record.info.role === 'user' });
+}
+
 function formatMessageAsMarkdown(record: SessionMessageRecord): string {
+  // Only the conversation roles carry parts. A synthetic message is either
+  // context the user attached to the next prompt — exported as Context, the
+  // way v1 exported it from inside the user message — or prompt plumbing a
+  // server plugin injected. Plumbing is not something the user wrote or the
+  // agent said, so it stays out of the transcript entirely.
+  if (record.info.role === 'synthetic') {
+    if (!readContextPart(record.info)) return '';
+    const context = formatContextMessage(record.info).trim();
+    return context ? `${formatMessageHeader(record)}\n\n${context}` : '';
+  }
+  if (!hasParts(record.info)) return '';
+
   const role = formatMessageHeader(record);
-  const text = formatMessageText(record.parts, { user: record.info.role === 'user' });
+  const text = formatMessageRecordText(record);
 
   if (!text) return '';
   return `${role}\n\n${text}`;

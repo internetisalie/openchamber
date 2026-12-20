@@ -330,18 +330,32 @@ function primeTerminalCopyInput(
   selection: string,
 ): void {
   input.value = selection;
-  if (selection.length === 0) return;
   input.select();
 }
 
 function clearPrimedTerminalCopyInput(
   input: Pick<HTMLTextAreaElement, 'value'>,
   primedSelection: string,
+  restingValue: string,
 ): void {
   // Only blank the copy we parked. The same textarea holds the IME candidate;
   // wiping whatever is there would cancel CJK composition.
   if (primedSelection.length === 0 || input.value !== primedSelection) return;
-  input.value = '';
+  input.value = restingValue;
+}
+
+/**
+ * What the hidden textarea holds between edits. Android keyboards delete the
+ * characters they typed through the field itself (Gboard's
+ * deleteSurroundingText), and in an empty field Chrome then fires no event at
+ * all; once that memory runs out, Gboard sends a Backspace keydown with an
+ * empty `code` the encoder cannot map. On Android the field therefore keeps
+ * one space before the caret: every deletion the keyboard makes removes it and
+ * fires an `input` event, which `onInput` turns into exactly one Backspace.
+ * Elsewhere the field stays empty.
+ */
+function terminalRestingInputValue(userAgent: string): string {
+  return /Android/i.test(userAgent) ? ' ' : '';
 }
 
 /**
@@ -378,6 +392,133 @@ export function isTerminalPasteShortcut(
   return isMacPlatform(platform) ? event.metaKey : event.ctrlKey && event.shiftKey;
 }
 
+/**
+ * macOS reserves Super (Cmd) for the application: no terminal program binds
+ * Cmd chords, and every menu accelerator (Cmd+B sidebar, Cmd+J terminal dock,
+ * Cmd+Q quit, the edit roles, ...) registers at the app level. The encoder
+ * drops Super for printable keys, so feeding these chords to the pty types
+ * stray text (Cmd+B sends "b") while preventDefault hides the chord from its
+ * accelerator. Stand down for the remaining Super chords and let the app
+ * claim them; the natural text editing chords are claimed first by
+ * `encodeMacLineShortcut`. Option (Alt) is the terminal's Meta key on macOS
+ * and stays untouched.
+ */
+export function isTerminalMacAppShortcut(
+  event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey'>,
+  platform = navigator.platform,
+) {
+  return isMacPlatform(platform) && event.metaKey && !event.ctrlKey;
+}
+
+/**
+ * On Windows and Linux the app zoom chords (Ctrl + =/-/0) belong to the
+ * embedding app: the desktop shell registers them as menu accelerators for
+ * font zoom, and the browser maps them to page zoom on the web. Ctrl+symbol
+ * combos have no legacy mapping, so encoding them would emit stray input and
+ * preventDefault would hide the key from the accelerator. Stand down instead
+ * and let the event reach it untouched. On macOS the Cmd chords are covered
+ * by `isTerminalMacAppShortcut`.
+ */
+export function isTerminalZoomShortcut(
+  event: Pick<KeyboardEvent, 'altKey' | 'code' | 'ctrlKey' | 'metaKey' | 'shiftKey'>,
+  platform = navigator.platform,
+) {
+  if (isMacPlatform(platform) || event.altKey || event.shiftKey) return false;
+  if (event.code !== 'Equal' && event.code !== 'Minus' && event.code !== 'Digit0') return false;
+  return event.ctrlKey && !event.metaKey;
+}
+
+type MacTextEditingEvent = Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'isComposing' | 'key' | 'metaKey' | 'shiftKey'>;
+
+/** Cmd+Backspace deletes to the line start (Ctrl+U); Cmd+Left/Right jump to its start or end (Ctrl+A/E). */
+export function encodeMacLineShortcut(event: MacTextEditingEvent, platform = navigator.platform): string | null {
+  if (!isMacPlatform(platform) || !event.metaKey || event.altKey || event.ctrlKey || event.shiftKey || event.isComposing) return null;
+  switch (event.key) {
+    case 'Backspace': return '\x15';
+    case 'ArrowLeft': return '\x01';
+    case 'ArrowRight': return '\x05';
+    default: return null;
+  }
+}
+
+export type TerminalViewportScroll = 'top' | 'bottom' | 'page-up' | 'page-down';
+
+const viewportScrollFor = (key: string): TerminalViewportScroll | null => {
+  switch (key) {
+    case 'Home': return 'top';
+    case 'End': return 'bottom';
+    case 'PageUp': return 'page-up';
+    case 'PageDown': return 'page-down';
+    default: return null;
+  }
+};
+
+/** Viewport scroll bindings for a plain shell. macOS uses Super, Windows and Linux Shift. */
+export function terminalViewportScrollShortcut(
+  event: MacTextEditingEvent,
+  platform = navigator.platform,
+): TerminalViewportScroll | null {
+  const scroll = viewportScrollFor(event.key);
+  if (scroll === null || event.ctrlKey || event.altKey || event.isComposing) return null;
+  const owned = isMacPlatform(platform)
+    ? event.metaKey && !event.shiftKey
+    : event.shiftKey && !event.metaKey;
+  return owned ? scroll : null;
+}
+
+// How long a delivered shortcut read keeps waiting for its native paste event.
+// WebKit dispatches that event after a UI-process round trip, so it can land
+// after the clipboard read has already resolved.
+const SHORTCUT_PASTE_ECHO_MS = 1000;
+
+/**
+ * Decides which of the racing paste paths reaches the shell. A paste shortcut
+ * starts a clipboard read and also lets the browser fire its own paste event;
+ * whichever arrives first delivers. Native-first is settled by the token: the
+ * event invalidates the read. Read-first (WebKit) leaves the native event of
+ * the same keystroke still to come, so the read records it as owed and the
+ * event is swallowed when it arrives. Browsers that never fire the event let
+ * the debt expire after `SHORTCUT_PASTE_ECHO_MS`.
+ */
+export class TerminalPasteArbiter {
+  private token = 0;
+  private owedNativePastes = 0;
+  private lastShortcutReadAt = 0;
+
+  /** Claims the race for a clipboard read about to start. */
+  beginRead(): number {
+    return ++this.token;
+  }
+
+  /**
+   * Whether the read for `token` delivers. `owesNativePaste` marks a read that
+   * delivers text for a keystroke whose native paste event may still come.
+   */
+  settleRead(token: number, owesNativePaste: boolean, now: number): boolean {
+    if (this.token !== token) return false;
+    this.token += 1;
+    if (owesNativePaste) {
+      this.expireOwedPastes(now);
+      this.owedNativePastes += 1;
+      this.lastShortcutReadAt = now;
+    }
+    return true;
+  }
+
+  /** Whether a native paste event with text delivers. */
+  settleNativePaste(now: number): boolean {
+    this.token += 1;
+    this.expireOwedPastes(now);
+    if (this.owedNativePastes === 0) return true;
+    this.owedNativePastes -= 1;
+    return false;
+  }
+
+  private expireOwedPastes(now: number): void {
+    if (now - this.lastShortcutReadAt > SHORTCUT_PASTE_ECHO_MS) this.owedNativePastes = 0;
+  }
+}
+
 function isTerminalCompositionCommitInput(event: Pick<InputEvent, 'inputType'>): boolean {
   return (
     event.inputType === '' ||
@@ -406,6 +547,10 @@ function shouldReportTerminalMouse(
 ): boolean {
   return tracking && !event.shiftKey && !event.ctrlKey && !event.metaKey;
 }
+
+// Chromium fires a middle click's PRIMARY paste right after its release. Bound
+// the wait so a click without a paste cannot swallow a later menu paste.
+const MIDDLE_CLICK_PASTE_WINDOW_MS = 1000;
 
 type TerminalMouseAction = 'press' | 'release' | 'motion';
 
@@ -554,6 +699,11 @@ export interface GhosttyTerminalSurfaceOptions {
   readonly onData: (data: string) => void;
   readonly onResize: (cols: number, rows: number) => void;
   readonly onSelectionChange?: () => void;
+  /**
+   * Reads PRIMARY on platforms with native selection access. When absent, the
+   * browser handles its own middle-click paste through the focused textarea.
+   */
+  readonly onMiddleClickPaste?: () => void;
   /** Return false to keep a key press from reaching the terminal (host shortcuts). */
   readonly beforeKey?: (event: KeyboardEvent) => boolean;
   readonly onLinkActivate?: (text: string, event: MouseEvent) => void;
@@ -568,6 +718,7 @@ export interface GhosttyTerminalSurfaceOptions {
 export class GhosttyTerminalSurface {
   readonly canvas: HTMLCanvasElement;
   readonly input: HTMLTextAreaElement;
+  readonly preedit: HTMLDivElement;
   readonly scrollbar: HTMLDivElement;
   cols = 1;
   rows = 1;
@@ -629,10 +780,12 @@ export class GhosttyTerminalSurface {
   private canvasConfigured = false;
   private theme: GhosttyTheme;
   private readonly suppressedKeyCodes = new Set<string>();
-  private pasteShortcutToken = 0;
+  private readonly pasteArbiter = new TerminalPasteArbiter();
+  private middleClickPasteAt: number | null = null;
   private copyShortcutToken = 0;
   private clearSelectionAfterCopy = false;
   private primedCopySelection = '';
+  private readonly restingInputValue = terminalRestingInputValue(navigator.userAgent);
   private wheelRemainder = 0;
   private lastMouseMotionData = '';
   private mouseAnyEventTracking = false;
@@ -648,6 +801,7 @@ export class GhosttyTerminalSurface {
     mount: HTMLElement,
     canvas: HTMLCanvasElement,
     input: HTMLTextAreaElement,
+    preedit: HTMLDivElement,
     scrollbar: HTMLDivElement,
     scrollbarThumb: HTMLDivElement,
     context: CanvasRenderingContext2D,
@@ -659,6 +813,7 @@ export class GhosttyTerminalSurface {
     this.mount = mount;
     this.canvas = canvas;
     this.input = input;
+    this.preedit = preedit;
     this.scrollbar = scrollbar;
     this.scrollbarThumb = scrollbarThumb;
     this.context = context;
@@ -672,6 +827,8 @@ export class GhosttyTerminalSurface {
     this.requestedFontFamily = options.font?.family;
     this.fontSize = terminalFontSize(options.font?.size);
     this.resizeObserver = new ResizeObserver(() => this.fit());
+    this.stylePreedit();
+    this.resetInput();
     this.installEvents();
     this.watchDevicePixelRatio();
     this.reducedMotionMedia?.addEventListener('change', this.onReducedMotionChange);
@@ -695,6 +852,11 @@ export class GhosttyTerminalSurface {
     input.autocomplete = 'off';
     input.spellcheck = false;
 
+    const preedit = document.createElement('div');
+    preedit.className = 'oc-terminal-preedit';
+    preedit.setAttribute('aria-hidden', 'true');
+    preedit.hidden = true;
+
     const scrollbar = document.createElement('div');
     scrollbar.className = 'oc-terminal-scrollbar';
     scrollbar.setAttribute('role', 'scrollbar');
@@ -705,7 +867,7 @@ export class GhosttyTerminalSurface {
     const scrollbarThumb = document.createElement('div');
     scrollbarThumb.className = 'oc-terminal-scrollbar-thumb';
     scrollbar.append(scrollbarThumb);
-    mount.replaceChildren(canvas, input, scrollbar);
+    mount.replaceChildren(canvas, input, preedit, scrollbar);
     // Size the backing store before the browser paints this canvas for the
     // first time. The font loads below yield to the compositor, and a canvas
     // whose intrinsic size later changes while its CSS box stays put (the box
@@ -754,6 +916,7 @@ export class GhosttyTerminalSurface {
       mount,
       canvas,
       input,
+      preedit,
       scrollbar,
       scrollbarThumb,
       context,
@@ -826,6 +989,7 @@ export class GhosttyTerminalSurface {
     if (this.disposed) return;
     this.theme = theme;
     this.core.setTheme(theme);
+    this.stylePreedit();
     this.forceFullRender = true;
     this.requestRender();
   }
@@ -849,6 +1013,7 @@ export class GhosttyTerminalSurface {
   private applyFontMetrics(): void {
     this.metrics = measureGhosttyCell(this.context, this.fontSize, this.fontFamily);
     this.core.resize(this.cols, this.rows, this.metrics.width, this.metrics.height);
+    this.stylePreedit();
     // Cached IME textarea coordinates are stale in the new cell geometry.
     this.inputLeft = -1;
     this.inputTop = -1;
@@ -963,22 +1128,25 @@ export class GhosttyTerminalSurface {
   }
 
   /**
-   * Pastes clipboard text read by the host (context menu) with the same
-   * bracketed-paste encoding as a native paste event. The read joins the same
-   * race the paste shortcut uses — the token is claimed before it starts — so
-   * a shortcut or native paste arriving during the read supersedes this one
-   * instead of both reaching the shell.
+   * Pastes clipboard text read by the host (context menu or middle click) with
+   * the same bracketed-paste encoding as a native paste event. The read joins
+   * the same race the paste shortcut uses — the token is claimed before it
+   * starts — so a shortcut or native paste arriving during the read supersedes
+   * this one instead of both reaching the shell.
+   *
+   * A middle click's native paste event is swallowed in `onPaste`, so this
+   * explicit read is the only delivery.
    */
   async pasteFromClipboard(
     readText: () => Promise<string>,
     isCurrent: () => boolean = () => true,
   ): Promise<void> {
-    const token = ++this.pasteShortcutToken;
+    const token = this.pasteArbiter.beginRead();
     const text = await readText();
-    if (this.disposed || this.pasteShortcutToken !== token || !isCurrent()) return;
-    // As in every paste path, delivering bumps the token so a clipboard read
-    // still in flight cannot land after this text reaches the shell.
-    this.pasteShortcutToken += 1;
+    if (this.disposed || !isCurrent()) return;
+    // Settling invalidates any other clipboard read still in flight, so it
+    // cannot land after this text reaches the shell.
+    if (!this.pasteArbiter.settleRead(token, false, performance.now())) return;
     if (text.length === 0) return;
     const encoded = this.core.encodePaste(text);
     if (encoded.length > 0) this.options.onData(encoded);
@@ -1112,15 +1280,21 @@ export class GhosttyTerminalSurface {
     if (
       this.canvas.parentElement === this.mount ||
       this.input.parentElement === this.mount ||
+      this.preedit.parentElement === this.mount ||
       this.scrollbar.parentElement === this.mount
     ) {
       this.canvas.remove();
       this.input.remove();
+      this.preedit.remove();
       this.scrollbar.remove();
     }
   }
 
   private readonly onKeyDown = (event: KeyboardEvent) => {
+    // A keyboard shortcut ends any middle-click gesture that never produced its
+    // native paste, so its timestamp cannot swallow this key's paste.
+    this.middleClickPasteAt = null;
+    this.restoreRestingCaret();
     this.updateLinkModifier(event);
     // Presses handled outside the terminal must also swallow their release:
     // beforeKey runs side effects (keybindings, navigation sends), so it cannot
@@ -1189,16 +1363,16 @@ export class GhosttyTerminalSurface {
       this.suppressedKeyCodes.add(event.code);
       const clipboard = navigator.clipboard;
       if (clipboard) {
-        // Race the async clipboard read against the browser's own paste event:
-        // the native event (dispatched synchronously with the default action)
-        // always claims the token first when it fires, and the read covers
-        // browsers whose paste shortcut produces no paste event. Not preventing
-        // the default keeps the native path alive when the read is denied.
-        const token = ++this.pasteShortcutToken;
+        // Race the async clipboard read against the browser's own paste event;
+        // TerminalPasteArbiter lets exactly one of them deliver. The read
+        // covers browsers whose paste shortcut produces no paste event. Not
+        // preventing the default keeps the native path alive when the read is
+        // denied.
+        const token = this.pasteArbiter.beginRead();
         void clipboard.readText().then(
           (text) => {
-            if (this.disposed || this.pasteShortcutToken !== token) return;
-            this.pasteShortcutToken += 1;
+            if (this.disposed) return;
+            if (!this.pasteArbiter.settleRead(token, text.length > 0, performance.now())) return;
             if (text.length > 0) this.options.onData(this.core.encodePaste(text));
           },
           () => {
@@ -1208,16 +1382,53 @@ export class GhosttyTerminalSurface {
       }
       return;
     }
+    const compositionKey = isTerminalCompositionKey(event, this.composing);
+    const lineShortcut = compositionKey ? null : encodeMacLineShortcut(event, navigator.platform);
+    const viewportScroll = compositionKey ? null : terminalViewportScrollShortcut(event, navigator.platform);
+    const shellShortcut = (lineShortcut !== null || viewportScroll !== null) && this.core.supportsShellShortcuts();
+    if (lineShortcut !== null && shellShortcut) {
+      this.suppressedKeyCodes.add(event.code);
+      event.preventDefault();
+      event.stopPropagation();
+      this.options.onData(lineShortcut);
+      return;
+    }
+    if (viewportScroll !== null && shellShortcut) {
+      const state = this.readScrollbarState();
+      if (state !== null) {
+        const page = Math.max(1, state.len);
+        this.scrollViewport({
+          top: -state.offset,
+          bottom: state.total - state.len - state.offset,
+          'page-up': -page,
+          'page-down': page,
+        }[viewportScroll]);
+      }
+      this.suppressedKeyCodes.add(event.code);
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (isTerminalMacAppShortcut(event) || isTerminalZoomShortcut(event)) {
+      // No preventDefault: the menu accelerator (or the browser's own chord
+      // handling and page zoom on the web) fires only when the renderer leaves the
+      // key alone. Swallow the release so Kitty report-event-types sessions
+      // do not see a release for a press the shell never received.
+      this.suppressedKeyCodes.add(event.code);
+      return;
+    }
     // keyCode 229 is Safari's only signal that this keydown opens an IME
     // composition; encoding it would double the committed text. Do not blank
     // the textarea first: onInput leaves the in-progress candidate there.
-    if (isTerminalCompositionKey(event, this.composing)) {
-      return;
-    }
+    if (compositionKey) return;
     this.clearPrimedCopy();
-    const data = this.core.encodeKey(event);
+    const wordShortcut = this.core.encodeMacWordShortcut(event, navigator.platform);
+    const data = wordShortcut ?? this.core.encodeKey(event, navigator.platform);
     if (data.length === 0) return;
-    this.suppressedKeyCodes.delete(event.code);
+    // A shortcut emits shell input rather than the physical key. Suppress its
+    // release even if the program enables Kitty event reporting before keyup.
+    if (wordShortcut !== null) this.suppressedKeyCodes.add(event.code);
+    else this.suppressedKeyCodes.delete(event.code);
     event.preventDefault();
     event.stopPropagation();
     this.options.onData(data);
@@ -1231,7 +1442,7 @@ export class GhosttyTerminalSurface {
     }
     // Ghostty's encoder only emits release codes when the terminal enabled the
     // Kitty report-event-types flag, so legacy sessions send nothing here.
-    const data = this.core.encodeKey(event, 'release');
+    const data = this.core.encodeKey(event, navigator.platform, 'release');
     if (data.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1271,17 +1482,60 @@ export class GhosttyTerminalSurface {
   }
 
   private primeCopy(selection: string): void {
+    // Rewriting the field ends the composition with no compositionend, leaving
+    // it open forever. The clipboard still gets the selection from the caller.
+    if (this.composing) return;
     this.primedCopySelection = selection;
+    // Nothing to park: keep the field at rest, the resting space included.
+    if (selection.length === 0) {
+      this.resetInput();
+      return;
+    }
     primeTerminalCopyInput(this.input, selection);
   }
 
   private clearPrimedCopy(): void {
-    clearPrimedTerminalCopyInput(this.input, this.primedCopySelection);
+    clearPrimedTerminalCopyInput(this.input, this.primedCopySelection, this.restingInputValue);
     this.primedCopySelection = '';
   }
 
+  /** Returns the textarea to its resting value with the caret at the end. */
+  private resetInput(): void {
+    this.input.value = this.restingInputValue;
+    const end = this.restingInputValue.length;
+    if (end > 0) this.input.setSelectionRange(end, end);
+  }
+
+  /**
+   * Gboard's space-bar swipe moves the caret in front of the resting space
+   * without firing any event, and the next deletion would then find nothing.
+   * Every key, including the keyboard's own code-229 key, arrives before its
+   * edit, so put the caret back there.
+   */
+  private restoreRestingCaret(): void {
+    const end = this.restingInputValue.length;
+    if (end === 0 || this.input.value !== this.restingInputValue) return;
+    if (this.input.selectionStart !== end || this.input.selectionEnd !== end) {
+      this.input.setSelectionRange(end, end);
+    }
+  }
+
+  /** Text the keyboard put in the textarea, without the resting value. */
+  private typedInput(): string {
+    const value = this.input.value;
+    const resting = this.restingInputValue;
+    if (resting.length === 0) return value;
+    // The caret ends after the inserted text: when the resting space is all
+    // that follows it, the keyboard had moved the caret in front of the space.
+    const caret = this.input.selectionEnd;
+    if (caret < value.length && value.slice(caret) === resting) return value.slice(0, caret);
+    if (value.startsWith(resting)) return value.slice(resting.length);
+    return value;
+  }
+
   private readonly onCopyEvent = (event: ClipboardEvent) => {
-    const selection = this.hasSelection() ? this.getSelection() : this.input.value;
+    const fieldText = this.input.value === this.restingInputValue ? '' : this.input.value;
+    const selection = this.hasSelection() ? this.getSelection() : fieldText;
     // Menu-role Copy never hits the keydown primer. The native action reads
     // this.input, so park the current selection first — including when
     // clipboardData is missing and we must not preventDefault.
@@ -1304,11 +1558,24 @@ export class GhosttyTerminalSurface {
     // would receive (for example an html-only clipboard converted to text)
     // leaks through onInput without bracketed-paste encoding.
     event.preventDefault();
+    // With the local selection bridge, the surface either reads PRIMARY or
+    // sends the middle click to a mouse-reporting application. Chromium still
+    // emits a paste event for either path, so suppress that follow-up paste.
+    const middleClickPasteAt = this.middleClickPasteAt;
+    this.middleClickPasteAt = null;
+    if (
+      middleClickPasteAt !== null
+      && event.timeStamp >= middleClickPasteAt
+      && event.timeStamp - middleClickPasteAt <= MIDDLE_CLICK_PASTE_WINDOW_MS
+    ) {
+      return;
+    }
     const data = event.clipboardData?.getData('text/plain') ?? '';
     if (data.length === 0) return;
-    // The native paste won the race with actual text; a pending clipboard read
-    // must not double. An empty native paste leaves the read as the only path.
-    this.pasteShortcutToken += 1;
+    // An empty native paste leaves the clipboard read as the only path. With
+    // text, the arbiter cancels a pending read, or swallows this event when
+    // the shortcut's read already delivered the same paste.
+    if (!this.pasteArbiter.settleNativePaste(performance.now())) return;
     this.options.onData(this.core.encodePaste(data));
   };
 
@@ -1318,11 +1585,16 @@ export class GhosttyTerminalSurface {
     this.composing = true;
   };
 
+  private readonly onCompositionUpdate = (event: CompositionEvent) => {
+    this.showPreedit(event.data);
+  };
+
   private readonly onCompositionEnd = (event: CompositionEvent) => {
     this.composing = false;
-    const data = this.input.value || event.data;
+    this.showPreedit('');
+    const data = this.typedInput() || event.data;
     if (data.length > 0) this.options.onData(data);
-    this.input.value = '';
+    this.resetInput();
     this.compositionInputToSuppress = data;
     this.compositionSuppressionTimer = window.setTimeout(() => {
       this.compositionInputToSuppress = null;
@@ -1334,16 +1606,33 @@ export class GhosttyTerminalSurface {
     // SAFETY: registered for the textarea's "input" event, which is dispatched as an InputEvent.
     const inputEvent = event as InputEvent;
     if (this.composing || inputEvent.isComposing) return;
-    const data = this.input.value || inputEvent.data || '';
+    if (this.restingInputValue.length > 0 && inputEvent.inputType === 'deleteContentBackward') {
+      // The keyboard deleted in the field instead of sending a Backspace the
+      // keydown handler could encode (see terminalRestingInputValue).
+      this.clearCompositionInputSuppression();
+      this.resetInput();
+      this.sendBackspace();
+      return;
+    }
+    const data = this.typedInput() || inputEvent.data || '';
     if (data === this.compositionInputToSuppress && isTerminalCompositionCommitInput(inputEvent)) {
       this.clearCompositionInputSuppression();
-      this.input.value = '';
+      this.resetInput();
       return;
     }
     this.clearCompositionInputSuppression();
     if (data.length > 0) this.options.onData(data);
-    this.input.value = '';
+    this.resetInput();
   };
+
+  private sendBackspace(): void {
+    const key = new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace' });
+    // An input event is a finished edit with no keyup to come, so report the
+    // release now; the encoder emits one only for Kitty report-all programs.
+    const data = this.core.encodeKey(key, navigator.platform)
+      + this.core.encodeKey(key, navigator.platform, 'release');
+    if (data.length > 0) this.options.onData(data);
+  }
 
   private clearCompositionInputSuppression(): void {
     if (this.compositionSuppressionTimer !== null) {
@@ -1361,8 +1650,35 @@ export class GhosttyTerminalSurface {
 
   private readonly onPointerDown = (event: PointerEvent) => {
     if (this.ignoresTouchPointer(event)) return;
+    const mouseTracking = this.core.isMouseTracking();
+    const onMiddleClickPaste = this.options.onMiddleClickPaste;
+    const middleClick = event.button === 1;
+    // Shift bypasses mouse reporting, as it did before the bridge. There the
+    // host reads PRIMARY directly; a terminal without the bridge keeps the
+    // browser's own middle-click paste.
+    const shiftBypassesMouse = middleClick && event.shiftKey;
+    const reportsMouse = shouldReportTerminalMouse(mouseTracking, event);
+    // A middle click pastes PRIMARY only when the application is not taking
+    // mouse events: tracking is off, or Shift bypassed it. While an
+    // application tracks the mouse, the click belongs to it.
+    const suppressesNativeMiddleClickPaste = Boolean(onMiddleClickPaste)
+      && middleClick
+      && !event.ctrlKey
+      && !event.metaKey;
+    const pastesPrimary = suppressesNativeMiddleClickPaste
+      && (!mouseTracking || shiftBypassesMouse);
+    // The bridge also suppresses Chromium's paste when a TUI owns the mouse
+    // click, or its mouse event would be followed by clipboard text in the PTY.
+    this.middleClickPasteAt = suppressesNativeMiddleClickPaste ? event.timeStamp : null;
     this.focus();
-    if (shouldReportTerminalMouse(this.core.isMouseTracking(), event)) {
+    if (pastesPrimary) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.canvas.setPointerCapture(event.pointerId);
+      onMiddleClickPaste?.();
+      return;
+    }
+    if (reportsMouse) {
       const button = ghosttyMouseButton(event.button);
       if (button === null) return;
       event.preventDefault();
@@ -1442,7 +1758,7 @@ export class GhosttyTerminalSurface {
       return;
     }
     this.lastMouseMotionData = '';
-    if (!this.selectionAnchorScreen || !this.canvas.hasPointerCapture(event.pointerId)) {
+    if (!(event.buttons & 1) || !this.selectionAnchorScreen || !this.canvas.hasPointerCapture(event.pointerId)) {
       this.updateHoverCursor(event);
       return;
     }
@@ -1553,6 +1869,13 @@ export class GhosttyTerminalSurface {
 
   private readonly onPointerUp = (event: PointerEvent) => {
     if (this.ignoresTouchPointer(event)) return;
+    if (event.type === 'pointercancel') {
+      this.middleClickPasteAt = null;
+    } else if (event.button === 1 && this.middleClickPasteAt !== null) {
+      // Chromium fires the PRIMARY paste on release, so refresh the timestamp
+      // there. A held click then stays inside the suppression window.
+      this.middleClickPasteAt = event.timeStamp;
+    }
     this.setSelectionAutoscroll(0);
     if (this.linkActivationPointerId === event.pointerId) {
       event.preventDefault();
@@ -1710,6 +2033,7 @@ export class GhosttyTerminalSurface {
     this.input.addEventListener('paste', this.onPaste);
     this.input.addEventListener('copy', this.onCopyEvent);
     this.input.addEventListener('compositionstart', this.onCompositionStart);
+    this.input.addEventListener('compositionupdate', this.onCompositionUpdate);
     this.input.addEventListener('compositionend', this.onCompositionEnd);
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     this.canvas.addEventListener('pointermove', this.onPointerMove);
@@ -1735,6 +2059,7 @@ export class GhosttyTerminalSurface {
     this.input.removeEventListener('paste', this.onPaste);
     this.input.removeEventListener('copy', this.onCopyEvent);
     this.input.removeEventListener('compositionstart', this.onCompositionStart);
+    this.input.removeEventListener('compositionupdate', this.onCompositionUpdate);
     this.input.removeEventListener('compositionend', this.onCompositionEnd);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
@@ -1878,6 +2203,7 @@ export class GhosttyTerminalSurface {
       selectionBackground: this.theme.selectionBackground,
     });
     this.positionInput();
+    this.positionPreedit();
     this.renderedCursorY =
       this.cursorOn && this.snapshot.cursorVisible && this.snapshot.cursorY >= 0
         ? this.snapshot.cursorY
@@ -1927,6 +2253,44 @@ export class GhosttyTerminalSurface {
     this.input.style.left = `${left}px`;
     this.input.style.top = `${top}px`;
     this.input.style.height = `${this.metrics.height}px`;
+  }
+
+  private stylePreedit(): void {
+    const { foreground, background } = this.theme;
+    const { style } = this.preedit;
+    style.font = `${this.fontSize}px ${this.fontFamily}`;
+    style.lineHeight = `${this.metrics.height}px`;
+    style.color = `rgb(${foreground.r}, ${foreground.g}, ${foreground.b})`;
+    style.backgroundColor = `rgb(${background.r}, ${background.g}, ${background.b})`;
+  }
+
+  /** An empty string ends the display: the composition was committed or cancelled. */
+  private showPreedit(text: string): void {
+    this.preedit.textContent = text;
+    this.preedit.hidden = text.length === 0;
+    this.positionPreedit();
+  }
+
+  /**
+   * Starts at the cursor's cell, also when the program hides the cursor, and
+   * slides left only as far as the terminal's right edge requires. A cursor
+   * scrolled out of the viewport leaves nowhere to draw.
+   */
+  private positionPreedit(): void {
+    if (this.preedit.hidden) return;
+    const cursorX = this.snapshot?.cursorX ?? -1;
+    const cursorY = this.snapshot?.cursorY ?? -1;
+    const onScreen = cursorX >= 0 && cursorY >= 0;
+    this.preedit.style.visibility = onScreen ? '' : 'hidden';
+    if (!onScreen) return;
+    const cursorLeft = CONTENT_PADDING + cursorX * this.metrics.width;
+    const maxLeft = this.mount.clientWidth - CONTENT_PADDING - this.preedit.offsetWidth;
+    const left = Math.max(CONTENT_PADDING, Math.min(cursorLeft, maxLeft));
+    // Cells start at fractions of a pixel; rounding right would leave a sliver of the block cursor.
+    this.preedit.style.left = `${Math.floor(left)}px`;
+    this.preedit.style.top = `${this.originY + cursorY * this.metrics.height}px`;
+    // Text wider than the terminal keeps its end, where the user is typing, in view.
+    this.preedit.scrollLeft = this.preedit.scrollWidth;
   }
 
   private cellAt(clientX: number, clientY: number): GhosttyGridPoint {

@@ -3,7 +3,6 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { useSessionUIStore } from '@/sync/session-ui-store';
 import { getDeferredSafeStorage } from '@/stores/utils/safeStorage';
-import type { SessionGroup } from '../types';
 import { useSessionProjectViewState } from './useSessionProjectViewState';
 
 class ElementStub implements Partial<Element> {
@@ -18,7 +17,7 @@ type DocumentStub = {
   documentElement?: Element;
   body?: Element;
 };
-type GlobalValue = typeof globalThis | typeof ElementStub | DocumentStub | boolean;
+type GlobalValue = typeof globalThis | typeof ElementStub | DocumentStub | URL | boolean;
 type HookCapture = {
   state?: ReturnType<typeof useSessionProjectViewState>['state'];
   actions?: ReturnType<typeof useSessionProjectViewState>['actions'];
@@ -53,6 +52,7 @@ const installMinimalDom = () => {
   documentStub.body = container;
   setGlobal('document', documentStub);
   setGlobal('window', globalThis);
+  setGlobal('location', new URL('http://localhost'));
   setGlobal('Element', ElementStub);
   setGlobal('HTMLElement', ElementStub);
   setGlobal('HTMLIFrameElement', ElementStub);
@@ -73,17 +73,17 @@ describe('useSessionProjectViewState', () => {
     const storage = getDeferredSafeStorage();
     storage.removeItem('oc.sessions.projectCollapse');
     storage.removeItem('oc.sessions.groupCollapse');
-    storage.removeItem('oc.sessions.groupOrder');
+    storage.removeItem('oc.sessions.activityCollapse');
   });
 
-  test('keeps stable state/actions and ignores selection-store updates', async () => {
+  const verifyCollapseActions = async (isVSCode: boolean) => {
     const dom = installMinimalDom();
     const root: Root = createRoot(dom.container);
     const capture: HookCapture = { renderCount: 0 };
     const projects = [{ id: 'project-a' }, { id: 'project-b' }];
     const Harness = () => {
       capture.renderCount += 1;
-      const viewState = useSessionProjectViewState({ isVSCode: true, projects });
+      const viewState = useSessionProjectViewState({ isVSCode, projects });
       capture.state = viewState.state;
       capture.actions = viewState.actions;
       return null;
@@ -105,53 +105,39 @@ describe('useSessionProjectViewState', () => {
 
       await act(async () => initialActions.toggleProject('project-a'));
       expect(capture.state?.collapsedProjects).toEqual(new Set(['project-a']));
-      await act(async () => initialActions.collapseAllProjects());
+      // Collapse all / Expand all drive every zone and leave a key no zone
+      // uses any more alone.
+      await act(async () => initialActions.setCollapsedActivities(new Set(['retired-zone'])));
+      await act(async () => initialActions.collapseAll());
       expect(capture.state?.collapsedProjects).toEqual(new Set(['project-a', 'project-b']));
-      await act(async () => initialActions.expandAllProjects());
+      const collapsed = ['retired-zone', 'pages', 'chats', 'pinned', 'work', 'timeline'];
+      if (!isVSCode) collapsed.push('global');
+      expect(capture.state?.collapsedActivities).toEqual(new Set(collapsed));
+      await act(async () => initialActions.expandAll());
       expect(capture.state?.collapsedProjects).toEqual(new Set());
+      expect(capture.state?.collapsedActivities).toEqual(new Set(['retired-zone']));
 
       await act(async () => initialActions.toggleGroup('project-a:group-a'));
       expect(capture.state?.collapsedGroups).toEqual(new Set(['project-a:group-a']));
-
-      await act(async () => {
-        initialActions.setGroupOrderByProject((previous) => {
-          const next = new Map(previous);
-          next.set('project-a', ['group-b', 'group-a']);
-          return next;
-        });
-      });
-      const group = (id: string): SessionGroup => ({
-        id,
-        label: id,
-        branch: null,
-        description: null,
-        isMain: false,
-        worktree: null,
-        directory: null,
-        sessions: [],
-      });
-      expect(capture.actions?.getOrderedGroups('project-a', [group('group-a'), group('group-b')])
-        .map((item) => item.id)).toEqual(['group-b', 'group-a']);
 
       await new Promise((resolve) => setTimeout(resolve, 0));
       const storage = getDeferredSafeStorage();
       expect(JSON.parse(storage.getItem('oc.sessions.projectCollapse') ?? 'null')).toEqual([]);
       expect(JSON.parse(storage.getItem('oc.sessions.groupCollapse') ?? 'null')).toEqual(['project-a:group-a']);
-      expect(JSON.parse(storage.getItem('oc.sessions.groupOrder') ?? 'null')).toEqual({
-        'project-a': ['group-b', 'group-a'],
-      });
+      expect(JSON.parse(storage.getItem('oc.sessions.activityCollapse') ?? 'null')).toEqual(['retired-zone']);
     } finally {
       await act(async () => root.unmount());
       dom.restore();
     }
-  });
+  };
+
+  test('keeps stable state/actions and excludes Global from Collapse All in VS Code', () => verifyCollapseActions(true));
+  test('keeps stable state/actions and includes Global in Collapse All in the full app', () => verifyCollapseActions(false));
 
   test('preserves malformed group storage until explicit user mutation', async () => {
     const storage = getDeferredSafeStorage();
     const malformedCollapse = '{malformed-collapse';
-    const malformedOrder = JSON.stringify({ 'project-a': ['group-a', 2] });
     storage.setItem('oc.sessions.groupCollapse', malformedCollapse);
-    storage.setItem('oc.sessions.groupOrder', malformedOrder);
     const dom = installMinimalDom();
     const root = createRoot(dom.container);
     const capture: HookCapture = { renderCount: 0 };
@@ -167,15 +153,11 @@ describe('useSessionProjectViewState', () => {
       await act(async () => root.render(React.createElement(Harness)));
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(capture.state?.collapsedGroups).toEqual(new Set());
-      expect(capture.state?.groupOrderByProject).toEqual(new Map());
       expect(storage.getItem('oc.sessions.groupCollapse')).toBe(malformedCollapse);
-      expect(storage.getItem('oc.sessions.groupOrder')).toBe(malformedOrder);
 
       await act(async () => capture.actions!.toggleGroup('project-a:group-a'));
-      await act(async () => capture.actions!.setGroupOrderByProject(new Map([['project-a', ['group-a']]])));
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(JSON.parse(storage.getItem('oc.sessions.groupCollapse') ?? 'null')).toEqual(['project-a:group-a']);
-      expect(JSON.parse(storage.getItem('oc.sessions.groupOrder') ?? 'null')).toEqual({ 'project-a': ['group-a'] });
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -186,7 +168,7 @@ describe('useSessionProjectViewState', () => {
     const storage = getDeferredSafeStorage();
     storage.setItem('oc.sessions.projectCollapse', JSON.stringify(['project-a']));
     storage.setItem('oc.sessions.groupCollapse', JSON.stringify(['project-a:group-a']));
-    storage.setItem('oc.sessions.groupOrder', JSON.stringify({ 'project-a': ['group-b', 'group-a'] }));
+    storage.setItem('oc.sessions.activityCollapse', JSON.stringify(['chats', 'work']));
     const dom = installMinimalDom();
     const root = createRoot(dom.container);
     const capture: HookCapture = { renderCount: 0 };
@@ -205,13 +187,12 @@ describe('useSessionProjectViewState', () => {
       await act(async () => root.render(React.createElement(Harness, { hidden: false })));
       expect(capture.state?.collapsedProjects).toEqual(new Set(['project-a']));
       expect(capture.state?.collapsedGroups).toEqual(new Set(['project-a:group-a']));
-      expect(capture.state?.groupOrderByProject).toEqual(new Map([['project-a', ['group-b', 'group-a']]]));
 
       await act(async () => root.render(null));
       await act(async () => root.render(React.createElement(Harness, { hidden: false })));
       expect(capture.state?.collapsedProjects).toEqual(new Set(['project-a']));
       expect(capture.state?.collapsedGroups).toEqual(new Set(['project-a:group-a']));
-      expect(capture.state?.groupOrderByProject).toEqual(new Map([['project-a', ['group-b', 'group-a']]]));
+      expect(capture.state?.collapsedActivities).toEqual(new Set(['chats', 'work']));
     } finally {
       await act(async () => root.unmount());
       dom.restore();

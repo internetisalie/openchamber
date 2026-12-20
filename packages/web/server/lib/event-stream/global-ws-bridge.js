@@ -46,9 +46,15 @@ export function createGlobalMessageStreamWsBridge({
       return;
     }
 
+    globalHub.flushPending();
     const replay = globalHub.replayAfter(requestedLastEventId);
     const ready = { type: 'ready', scope: 'global' };
     if (replay === null) ready.replayReset = true;
+    // The events after the client's cursor follow in full: it missed nothing.
+    else if (requestedLastEventId) ready.replayed = true;
+    // No replay follows, so the client resumes from here: one that receives
+    // no event before its next reconnect still has a cursor to name.
+    if (!ready.replayed) ready.cursor = globalHub.cursor();
     const sent = sendMessageStreamWsFrame(socket, ready);
     if (!sent) {
       removeClient(socket);
@@ -85,6 +91,8 @@ export function createGlobalMessageStreamWsBridge({
     }
   };
 
+  // Browser clients take the events of isolated spaces too: each frame carries its directory,
+  // and a space's directory is one more project directory to the UI.
   const unsubscribeEvent = globalHub.subscribeEvent((event) => {
     const { payload } = event;
     for (const socket of Array.from(clients)) {
@@ -109,8 +117,8 @@ export function createGlobalMessageStreamWsBridge({
           removeClient(socket);
         }
       }
-    });
-  });
+    }, { spaceId: event.spaceId });
+  }, { spaces: true });
 
   const unsubscribeStatus = globalHub.subscribeStatus((status) => {
     if (status.type === 'connect') {
@@ -124,6 +132,7 @@ export function createGlobalMessageStreamWsBridge({
           const sent = sendMessageStreamWsFrame(socket, {
             type: 'ready',
             scope: 'global',
+            cursor: globalHub.cursor(),
           });
           if (!sent) {
             removeClient(socket);

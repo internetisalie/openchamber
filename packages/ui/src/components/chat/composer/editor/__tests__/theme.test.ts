@@ -26,6 +26,16 @@ function installationError(extension: Extension): string | null {
 
 describe('composerEditorTheme', () => {
     /**
+     * The composer's fill differs by theme (the canvas in light themes), so its
+     * text must follow the composer's own foreground. The elevated foreground
+     * alone typed white on white in a light theme with dark elevated surfaces.
+     */
+    test('text and caret take the composer foreground, not the elevated one alone', () => {
+        expect(declarations).toContain('var(--oc-composer-foreground, var(--surface-elevated-foreground))');
+        expect(declarations.replaceAll('var(--oc-composer-foreground, var(--surface-elevated-foreground))', '')).not.toContain('--surface-elevated-foreground');
+    });
+
+    /**
      * EditorView.theme compiles its selectors when this module is imported and
      * throws RangeError on a scope it was not given — `&light` and `&dark`
      * among them, despite both appearing throughout CodeMirror's own base
@@ -145,7 +155,8 @@ describe('composerNativeSelectionTheme', () => {
         expect(rule!.includes('.cm-line')).toBe(true);
         const value = (NATIVE_SELECTION_THEME_SPEC as Record<string, Record<string, string>>)[rule!];
         expect(value.backgroundColor.includes('!important')).toBe(true);
-        expect(value.backgroundColor.includes('transparent')).toBe(true);
+        expect(value.backgroundColor).toBe('var(--interactive-selection) !important');
+        expect(value.color).toBe('var(--interactive-selection-foreground) !important');
     });
 
     test('the painted selection layer is hidden so highlights do not stack', () => {

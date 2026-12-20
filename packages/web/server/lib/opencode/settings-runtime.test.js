@@ -1,16 +1,26 @@
 import { describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
+import { readFileSync, statSync } from 'node:fs';
 import fsPromises from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { nextTick } from 'node:process';
 import { createProjectIdFromPath, projectConfigFileStemOf } from '../projects/project-id.js';
+import { createManagedConfigRuntime } from './managed-config-file.js';
 import { createSettingsRuntime } from './settings-runtime.js';
 
-const createRuntime = async ({ mergePersistedSettings = (_current, changes) => changes } = {}) => {
+const createRuntime = async ({
+  mergePersistedSettings = (_current, changes) => changes,
+  onManagedPluginSettingsChanged = undefined,
+  onPermissionDefaultModeChanged = undefined,
+  onLastDirectoryChanged = undefined,
+  chatRoots = undefined,
+  fs = fsPromises,
+} = {}) => {
   const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-runtime-'));
   const settingsFilePath = path.join(tempRoot, 'settings.json');
   const runtime = createSettingsRuntime({
-    fsPromises,
+    fsPromises: fs,
     path,
     crypto,
     SETTINGS_FILE_PATH: settingsFilePath,
@@ -26,6 +36,10 @@ const createRuntime = async ({ mergePersistedSettings = (_current, changes) => c
     normalizeManagedRemoteTunnelPresetTokens: (value) => value,
     syncManagedRemoteTunnelConfigWithPresets: async () => {},
     upsertManagedRemoteTunnelToken: async () => {},
+    chatRoots,
+    onManagedPluginSettingsChanged,
+    onPermissionDefaultModeChanged,
+    onLastDirectoryChanged,
   });
 
   return {
@@ -39,6 +53,203 @@ const createRuntime = async ({ mergePersistedSettings = (_current, changes) => c
 };
 
 describe('settings runtime', () => {
+  it('serializes session project registration with settings writes without changing navigation', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({ mergePersistedSettings: (current, changes) => ({ ...current, ...changes }) });
+    try {
+      const kept = createProjectIdFromPath('/kept');
+      const added = createProjectIdFromPath('/new');
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ projects: [{ id: kept, path: '/kept', label: 'Kept' }], activeProjectId: kept, lastDirectory: '/kept', future: 42 }));
+      const append = () => runtime.registerSessionProject((projects) => projects.find(p => p.id === added) ?? { id: added, path: '/new' });
+      await Promise.all([append(), runtime.persistSettings({ lightThemeId: 'test' }), append()]);
+      const stored = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      expect(stored.projects).toEqual([{ id: kept, path: '/kept', label: 'Kept' }, { id: added, path: '/new' }]);
+      expect(stored).toMatchObject({ activeProjectId: kept, lastDirectory: '/kept', future: 42, lightThemeId: 'test' });
+    } finally { await cleanup(); }
+  });
+
+  it('resolves changes against the settings left by the save queued before them', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({ mergePersistedSettings: (current, changes) => ({ ...current, ...changes }) });
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ lightThemeId: 'old' }));
+      await Promise.all([
+        runtime.persistSettings({ lightThemeId: 'queued-first' }),
+        runtime.persistResolvedSettings((current) => ({ darkThemeId: `after-${current.lightThemeId}` })),
+      ]);
+      const stored = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      expect(stored).toMatchObject({ lightThemeId: 'queued-first', darkThemeId: 'after-queued-first' });
+    } finally { await cleanup(); }
+  });
+
+  it('does not overwrite a malformed registry and allows registration after repair', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, '{broken');
+      const append = () => runtime.registerSessionProject(() => ({ id: 'new', path: '/new' }));
+      await expect(append()).rejects.toThrow();
+      expect(await fsPromises.readFile(settingsFilePath, 'utf8')).toBe('{broken');
+      await fsPromises.writeFile(settingsFilePath, '{"projects":[]}');
+      await expect(append()).resolves.toEqual({ id: 'new', path: '/new' });
+    } finally { await cleanup(); }
+  });
+
+  it('preserves the registry after a failed session append and allows retry', async () => {
+    let fail = true;
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({ fs: {
+      ...fsPromises,
+      rename: async (...args) => {
+        if (fail) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+        return fsPromises.rename(...args);
+      },
+    } });
+    try {
+      const original = '{"projects":[],"lastDirectory":"/kept"}';
+      await fsPromises.writeFile(settingsFilePath, original);
+      const append = () => runtime.registerSessionProject(() => ({ id: 'new', path: '/new' }));
+      await expect(append()).rejects.toThrow();
+      expect(await fsPromises.readFile(settingsFilePath, 'utf8')).toBe(original);
+      fail = false;
+      await expect(append()).resolves.toEqual({ id: 'new', path: '/new' });
+    } finally { await cleanup(); }
+  });
+
+  it('reports the directory the UI moved to, once per change', async () => {
+    const onLastDirectoryChanged = vi.fn();
+    const { runtime, cleanup } = await createRuntime({
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+      onLastDirectoryChanged,
+    });
+    try {
+      await runtime.persistSettings({ lastDirectory: '/work/a' });
+      await runtime.persistSettings({ lastDirectory: '/work/a' });
+      await runtime.persistSettings({ lightThemeId: 'flexoki-light' });
+      await runtime.persistSettings({ lastDirectory: '/work/b' });
+      expect(onLastDirectoryChanged.mock.calls).toEqual([['/work/a'], ['/work/b']]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('refreshes the managed OpenCode config only when a managed plugin setting changed', async () => {
+    const onManagedPluginSettingsChanged = vi.fn(async () => {});
+    const { runtime, cleanup } = await createRuntime({ onManagedPluginSettingsChanged });
+    try {
+      await runtime.persistSettings({ lightThemeId: 'flexoki-light' });
+      expect(onManagedPluginSettingsChanged).not.toHaveBeenCalled();
+
+      await runtime.persistSettings({ agentWebToolEnabled: false });
+      expect(onManagedPluginSettingsChanged).toHaveBeenCalledTimes(1);
+
+      // The limit failover plugin loads only while one of its options is set.
+      await runtime.persistSettings({ fallbackModel: 'openai/gpt-5.6' });
+      await runtime.persistSettings({ accountSwitchProviders: ['anthropic'] });
+      expect(onManagedPluginSettingsChanged).toHaveBeenCalledTimes(3);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('tells the running spaces the default permission mode only when it changed, once it is written', async () => {
+    const seen = [];
+    let settingsFilePath = '';
+    const { runtime, cleanup, settingsFilePath: filePath } = await createRuntime({
+      onPermissionDefaultModeChanged: async (mode) => {
+        seen.push([mode, JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8')).permissionDefaultMode]);
+      },
+    });
+    settingsFilePath = filePath;
+    try {
+      await runtime.persistSettings({ lightThemeId: 'flexoki-light' });
+      await runtime.persistSettings({ permissionDefaultMode: 'auto' });
+      await runtime.persistSettings({ permissionDefaultMode: 'auto' });
+      await vi.waitFor(() => expect(seen).toEqual([['auto', 'auto']]));
+      await runtime.persistSettings({ permissionDefaultMode: 'ask' });
+      await vi.waitFor(() => expect(seen).toEqual([['auto', 'auto'], ['ask', 'ask']]));
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('still answers the settings write when the managed config refresh fails', async () => {
+    const onManagedPluginSettingsChanged = vi.fn(async () => { throw new Error('disk full'); });
+    const { runtime, cleanup } = await createRuntime({ onManagedPluginSettingsChanged });
+    try {
+      await expect(runtime.persistSettings({ agentMemoryToolEnabled: true }))
+        .resolves.toMatchObject({ agentMemoryToolEnabled: true });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('round-trips both archived-only retention states through instance settings', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime();
+    try {
+      for (const sessionRetentionOnlyArchived of [true, false]) {
+        const settings = { sessionRetentionOnlyArchived, sessionRetentionAction: 'delete', autoDeleteAfterDays: 30 };
+        await runtime.persistSettings(settings);
+        expect(await runtime.readSettingsFromDisk()).toEqual(settings);
+        expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'))).toEqual(settings);
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps scheduling off for someone who had switched the control tool off', async () => {
+    const { runtime, cleanup } = await createRuntime();
+    try {
+      await runtime.persistSettings({ agentControlToolEnabled: false });
+      expect(await runtime.readSettingsFromDiskMigrated()).toMatchObject({ agentControlToolEnabled: false, agentScheduleToolEnabled: false });
+
+      // A choice made after the split stays.
+      await runtime.persistSettings({ agentControlToolEnabled: false, agentScheduleToolEnabled: true });
+      expect((await runtime.readSettingsFromDiskMigrated()).agentScheduleToolEnabled).toBe(true);
+
+      await runtime.persistSettings({ agentControlToolEnabled: true });
+      expect(await runtime.readSettingsFromDiskMigrated()).not.toHaveProperty('agentScheduleToolEnabled');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('turns a stored last directory into a project only while one is stored', async () => {
+    const { runtime, tempRoot, cleanup } = await createRuntime();
+    try {
+      const directory = path.join(tempRoot, 'removed-project');
+      await fsPromises.mkdir(directory);
+      // The legacy migration: no projects, a last directory on disk.
+      await runtime.writeSettingsToDisk({ projects: [], lastDirectory: directory });
+      expect((await runtime.readSettingsFromDiskMigrated()).projects).toEqual([
+        expect.objectContaining({ path: directory }),
+      ]);
+      // Removing the last project forgets the last directory with ''.
+      await runtime.writeSettingsToDisk({ projects: [], lastDirectory: '' });
+      expect((await runtime.readSettingsFromDiskMigrated()).projects).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('never turns a chat folder stored as the last directory into a project', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-chats-'));
+    const chatsRoot = path.join(tempRoot, 'chats');
+    const { runtime, cleanup } = await createRuntime({ chatRoots: [chatsRoot] });
+    try {
+      const chat = path.join(chatsRoot, '2026-10-12', 'session-a');
+      await fsPromises.mkdir(chat, { recursive: true });
+      await runtime.writeSettingsToDisk({ projects: [], lastDirectory: chat });
+      expect((await runtime.readSettingsFromDiskMigrated()).projects).toEqual([]);
+
+      // The same folder reached through a link to the chats root.
+      const alias = path.join(tempRoot, 'chats-alias');
+      await fsPromises.symlink(chatsRoot, alias, 'junction');
+      await runtime.writeSettingsToDisk({ projects: [], lastDirectory: path.join(alias, '2026-10-12', 'session-a') });
+      expect((await runtime.readSettingsFromDiskMigrated()).projects).toEqual([]);
+    } finally {
+      await cleanup();
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it('uses OpenChamber themes when a new install has no theme preferences', async () => {
     const { runtime, cleanup } = await createRuntime();
     try {
@@ -68,13 +279,14 @@ describe('settings runtime', () => {
     }
   });
 
-  it('round-trips shared sidebar preferences through preferences.json', async () => {
+  it('round-trips shared profile preferences through preferences.json', async () => {
     const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
     const preferences = {
       sidebarProjectDisplayMode: 'single',
-      sidebarSessionGroupingMode: 'flat',
+      sidebarViewMode: 'timeline',
       sidebarProjectSortOrder: 'date-added',
-      sidebarShowRecentSection: false,
+      sidebarShowChatsSection: false,
+      selectionApprovalText: '认可此方案 👍',
     };
     try {
       await runtime.persistSettings(preferences);
@@ -84,6 +296,8 @@ describe('settings runtime', () => {
       expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'))).toEqual(preferences);
       const stored = JSON.parse(await fsPromises.readFile(path.join(tempRoot, 'preferences.json'), 'utf8'));
       expect(Object.fromEntries(Object.entries(stored.fields).map(([key, entry]) => [key, entry.value]))).toEqual(preferences);
+      await runtime.persistSettings({ ...preferences, selectionApprovalText: '' });
+      await expect(runtime.readSettingsFromDisk()).resolves.toEqual({ ...preferences, selectionApprovalText: '' });
     } finally {
       await cleanup();
     }
@@ -351,6 +565,70 @@ describe('settings runtime', () => {
     }
   });
 
+  it('writes the next save after one failed with a full disk', async () => {
+    let failNextSettingsWrite = true;
+    const fs = {
+      ...fsPromises,
+      writeFile: async (file, ...rest) => {
+        if (failNextSettingsWrite && path.basename(String(file)).startsWith('settings.json.tmp-')) {
+          failNextSettingsWrite = false;
+          const error = new Error('ENOSPC: no space left on device, write');
+          error.code = 'ENOSPC';
+          throw error;
+        }
+        return fsPromises.writeFile(file, ...rest);
+      },
+    };
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({
+      fs,
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(runtime.persistSettings({ lightThemeId: 'flexoki-light' })).rejects.toThrow('ENOSPC');
+      await expect(runtime.persistSettings({ lastDirectory: '/work/a' })).resolves.toMatchObject({ lastDirectory: '/work/a' });
+      const onDisk = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      expect(onDisk.lastDirectory).toBe('/work/a');
+      expect((await runtime.readSettingsFromDisk()).lightThemeId).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+      await cleanup();
+    }
+  });
+
+  it('writes a save already queued behind one that fails with a full disk', async () => {
+    let failNextSettingsWrite = true;
+    const fs = {
+      ...fsPromises,
+      writeFile: async (file, ...rest) => {
+        if (failNextSettingsWrite && path.basename(String(file)).startsWith('settings.json.tmp-')) {
+          failNextSettingsWrite = false;
+          const error = new Error('ENOSPC: no space left on device, write');
+          error.code = 'ENOSPC';
+          throw error;
+        }
+        return fsPromises.writeFile(file, ...rest);
+      },
+    };
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({
+      fs,
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const first = runtime.persistSettings({ lightThemeId: 'flexoki-light' });
+      const second = runtime.persistSettings({ lastDirectory: '/work/b' });
+      await expect(first).rejects.toThrow('ENOSPC');
+      await expect(second).resolves.toMatchObject({ lastDirectory: '/work/b' });
+      const onDisk = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      expect(onDisk.lastDirectory).toBe('/work/b');
+      expect((await runtime.readSettingsFromDisk()).lightThemeId).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+      await cleanup();
+    }
+  });
+
   it('removes temp file when writeSettingsToDisk encounters a write error', async () => {
     const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-runtime-'));
     const settingsFilePath = path.join(tempRoot, 'settings.json');
@@ -390,6 +668,192 @@ describe('settings runtime', () => {
       expect(files.some((f) => f.startsWith('settings.json.tmp-'))).toBe(false);
     } finally {
       await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('settings runtime: project directory pruning', () => {
+  const seedProjects = async ({ runtime, settingsFilePath, tempRoot }) => {
+    const settings = await runtime.readSettingsFromDiskMigrated();
+    const projects = ['A', 'B', 'C'].map((label) => {
+      const directory = path.join(tempRoot, label);
+      return { id: createProjectIdFromPath(directory), path: directory, label };
+    });
+    await Promise.all(projects.map((project) => fsPromises.mkdir(project.path)));
+    const original = JSON.stringify({ ...settings, projects, activeProjectId: projects[0].id });
+    await fsPromises.writeFile(settingsFilePath, original);
+    return { projects, original };
+  };
+
+  const pauseSettingsCommit = () => {
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const committed = Promise.withResolvers();
+    let armed = false;
+    let paused = false;
+    const commitFirst = async (from, to) => {
+      paused = true;
+      started.resolve();
+      await resume.promise;
+      try { await fsPromises.rename(from, to); } finally { committed.resolve(); }
+    };
+    return {
+      arm: () => { armed = true; },
+      started: started.promise,
+      resume: resume.resolve,
+      fs: {
+        ...fsPromises,
+        readFile: async (file, encoding) => readFileSync(file, encoding),
+        stat: async (file) => statSync(file),
+        rename: async (from, to) => {
+          if (!armed || path.basename(to) !== 'settings.json') return fsPromises.rename(from, to);
+          if (!paused) return commitFirst(from, to);
+          await committed.promise;
+          return fsPromises.rename(from, to);
+        },
+      },
+    };
+  };
+
+  const pruningWrites = [
+    {
+      name: 'session-project registration',
+      save: (runtime, added) => runtime.registerSessionProject(() => added),
+      savedKeys: {},
+      includesAdded: true,
+    },
+    {
+      name: 'persistSettings',
+      save: (runtime) => runtime.persistSettings({ desktopKeepAwakeEnabled: true, fontSize: 130 }),
+      savedKeys: { desktopKeepAwakeEnabled: true, fontSize: 130 },
+      includesAdded: false,
+    },
+  ];
+
+  it.each(pruningWrites)('an overlapping $name survives pruning', async ({ save, savedKeys, includesAdded }) => {
+    const commit = pauseSettingsCommit();
+    const fixture = await createRuntime({ fs: commit.fs, mergePersistedSettings: (current, changes) => ({ ...current, ...changes }) });
+    const { runtime, settingsFilePath, tempRoot, cleanup } = fixture;
+    try {
+      const { projects: [a, b, c], original } = await seedProjects(fixture);
+      await runtime.readSettingsFromDiskMigrated();
+      await fsPromises.rmdir(b.path);
+      const directory = path.join(tempRoot, 'Added');
+      await fsPromises.mkdir(directory);
+      const added = { id: createProjectIdFromPath(directory), path: directory, label: 'Added' };
+      commit.arm();
+      const savePromise = save(runtime, added);
+      await commit.started;
+      const readPromise = runtime.readSettingsFromDiskMigrated();
+      // Reads and stats settle without I/O; drain their promise jobs while the first rename is paused.
+      await new Promise((resolve) => { nextTick(resolve); });
+      commit.resume();
+      const [, read] = await Promise.all([savePromise, readPromise]);
+      const expected = { ...JSON.parse(original), ...savedKeys, projects: includesAdded ? [a, c, added] : [a, c] };
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'))).toEqual(expected);
+      expect(read).toEqual(expected);
+    } finally {
+      commit.resume();
+      await cleanup();
+    }
+  });
+
+  it('lets a managed-config refresh prune projects during a settings save', async () => {
+    let managedConfig;
+    const fixture = await createRuntime({
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+      onManagedPluginSettingsChanged: () => managedConfig.refreshManagedConfigFile(),
+    });
+    const { runtime, tempRoot, cleanup } = fixture;
+    try {
+      managedConfig = createManagedConfigRuntime({
+        fsPromises,
+        path,
+        instanceDir: tempRoot,
+        env: {},
+        readSettings: runtime.readSettingsFromDiskMigrated,
+      });
+      const { projects: [a, b, c] } = await seedProjects(fixture);
+      await fsPromises.rmdir(a.path);
+      await runtime.persistSettings({ agentWebToolEnabled: false });
+      const stored = await runtime.readSettingsFromDiskStrict();
+      expect({ projects: stored.projects, activeProjectId: stored.activeProjectId, agentWebToolEnabled: stored.agentWebToolEnabled })
+        .toEqual({ projects: [b, c], activeProjectId: b.id, agentWebToolEnabled: false });
+      await fsPromises.access(managedConfig.filePath);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each([
+    { removedCount: 1 },
+    { removedCount: 3 },
+  ])('repairs the active project when pruning $removedCount entries', async ({ removedCount }) => {
+    const fixture = await createRuntime();
+    const { runtime, cleanup } = fixture;
+    try {
+      const { projects, original } = await seedProjects(fixture);
+      await Promise.all(projects.slice(0, removedCount).map((project) => fsPromises.rmdir(project.path)));
+      const remaining = projects.slice(removedCount);
+      const expected = { ...JSON.parse(original), projects: remaining, activeProjectId: remaining[0]?.id };
+      expect(await runtime.readSettingsFromDiskMigrated({ surface: 'web' })).toEqual(expected);
+      expect(await runtime.readSettingsFromDiskStrict()).toStrictEqual(JSON.parse(JSON.stringify(expected)));
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each([
+    ['base', undefined],
+    ['web', { surface: 'web' }],
+  ])('removes a deleted project from the %s settings read and disk', async (_kind, options) => {
+    const fixture = await createRuntime();
+    try {
+      const { projects: [a, b, c] } = await seedProjects(fixture);
+      await fsPromises.rmdir(b.path);
+
+      const settings = await fixture.runtime.readSettingsFromDiskMigrated(options);
+      expect(settings.projects).toEqual([a, c]);
+      const stored = JSON.parse(await fsPromises.readFile(fixture.settingsFilePath, 'utf8'));
+      expect(stored.projects).toEqual([a, c]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('keeps existing projects in order without rewriting settings.json', async () => {
+    const fixture = await createRuntime();
+    try {
+      const { projects, original } = await seedProjects(fixture);
+
+      const settings = await fixture.runtime.readSettingsFromDiskMigrated();
+      expect(settings.projects).toEqual(projects);
+      await expect(fsPromises.readFile(fixture.settingsFilePath, 'utf8')).resolves.toBe(original);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('returns a clean project list while the settings queue is busy', async () => {
+    const commit = pauseSettingsCommit();
+    const fixture = await createRuntime({ fs: commit.fs });
+    const { runtime, tempRoot, cleanup } = fixture;
+    try {
+      const { original } = await seedProjects(fixture);
+      await runtime.readSettingsFromDiskMigrated();
+      commit.arm();
+      const save = runtime.registerSessionProject(() => ({ id: createProjectIdFromPath(tempRoot), path: tempRoot }));
+      await commit.started;
+      let snapshot;
+      const read = runtime.readSettingsFromDiskMigrated().then((settings) => { snapshot = settings; });
+      await new Promise((resolve) => { nextTick(resolve); });
+      const beforeCommit = snapshot;
+      commit.resume();
+      await Promise.all([save, read]);
+      expect(beforeCommit).toEqual(JSON.parse(original));
+    } finally {
+      commit.resume();
+      await cleanup();
     }
   });
 });
@@ -521,6 +985,20 @@ describe('settings runtime: per-surface profile keys', () => {
     }
   });
 
+  it('a per-surface key set only from one surface survives writes from other surfaces and the base', async () => {
+    const { runtime, tempRoot, cleanup } = await createMergingRuntime();
+    try {
+      await runtime.persistSettings({ chatWidth: 'wider' }, { surface: 'desktop' });
+      await runtime.persistSettings({ showReasoningTraces: true }, { surface: 'web' });
+      await runtime.persistSettings({ showReasoningTraces: false });
+      const stored = await readJson(path.join(tempRoot, 'preferences.json'));
+      expect(stored.fields.chatWidth.surfaces.desktop.value).toBe('wider');
+      expect((await runtime.readSettingsFromDisk({ surface: 'desktop' })).chatWidth).toBe('wider');
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('a surface write of an unrelated key does not copy the resolved per-surface view into the file', async () => {
     const { runtime, tempRoot, cleanup } = await createMergingRuntime();
     try {
@@ -543,6 +1021,65 @@ describe('settings runtime: per-surface profile keys', () => {
       const stored = await readJson(path.join(tempRoot, 'preferences.json'));
       expect(stored.fields.fontSize.value).toBe(90);
       expect(stored.fields.fontSize.surfaces).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+describe('settings runtime: notification templates', () => {
+  const emptyTemplates = {
+    completion: { title: '', message: '' },
+    error: { title: '', message: '' },
+    question: { title: '', message: '' },
+    subtask: { title: '', message: '' },
+  };
+  const legacySeed = {
+    completion: { title: '{agent_name} is ready', message: '{model_name} completed the task' },
+    error: { title: 'Tool error', message: '{last_message}' },
+    question: { title: 'Input needed', message: '{last_message}' },
+    subtask: { title: '{agent_name} is ready', message: '{model_name} completed the task' },
+  };
+
+  it('clears the English seed older builds wrote, so the defaults follow the interface language', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ locale: 'zh-CN', notificationTemplates: legacySeed }));
+      const settings = await runtime.readSettingsFromDiskMigrated();
+      expect(settings.notificationTemplates).toEqual(emptyTemplates);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps templates the user wrote', async () => {
+    const custom = {
+      completion: { title: 'Fertig', message: '{last_message}' },
+      error: { title: 'Fehler', message: '{last_message}' },
+      question: { title: 'Eingabe', message: '{last_message}' },
+      subtask: { title: 'Unteraufgabe fertig', message: '' },
+    };
+    const { runtime, settingsFilePath, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ notificationTemplates: custom }));
+      const settings = await runtime.readSettingsFromDiskMigrated();
+      expect(settings.notificationTemplates).toEqual(custom);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('fills a missing event with empty fields and leaves the others alone', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({
+        notificationTemplates: { completion: { title: 'Fertig', message: '' } },
+      }));
+      const settings = await runtime.readSettingsFromDiskMigrated();
+      expect(settings.notificationTemplates).toEqual({
+        ...emptyTemplates,
+        completion: { title: 'Fertig', message: '' },
+      });
     } finally {
       await cleanup();
     }

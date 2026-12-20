@@ -6,6 +6,7 @@ import { installHookTestDom } from '../test-utils/testDom';
 import { useDirectoryStore } from '@/stores/useDirectoryStore';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { useSessionUIStore } from '@/sync/session-ui-store';
+import { useGlobalSyncStore } from '@/sync/global-sync-store';
 import type { WorktreeMetadata } from '@/types/worktree';
 
 type Event =
@@ -38,8 +39,8 @@ const childStores = {
   },
   clearBootstrapDemand: (owner: string) => state.clearedOwners.push(owner),
 };
-type GlobalSessionsState = { activeSessions: never[]; archivedSessions: never[]; status: 'ready' };
-const globalSessions: GlobalSessionsState = { activeSessions: [], archivedSessions: [], status: 'ready' };
+type GlobalSessionsState = { activeSessions: never[]; archivedSessions: never[]; authoritativeSessions: never[]; status: 'ready' };
+const globalSessions: GlobalSessionsState = { activeSessions: [], archivedSessions: [], authoritativeSessions: [], status: 'ready' };
 
 mock.module('@/sync/sync-context', () => ({
   useChildStoreManager: () => childStores,
@@ -104,6 +105,7 @@ describe('useSessionListSync', () => {
     useProjectsStore.setState({ projects, activeProjectId: 'project' });
     useDirectoryStore.setState({ currentDirectory: '/project' });
     useSessionUIStore.setState({ currentSessionDirectory: null, availableWorktreesByProject: new Map() });
+    useGlobalSyncStore.setState({ projects: [] });
   });
 
   afterEach(() => {
@@ -111,16 +113,33 @@ describe('useSessionListSync', () => {
     dom.restore();
   });
 
-  test('leaves initial global refresh to the root poller while publishing complete demand', () => {
+  test('leaves initial global refresh to the root poller and demands only the current directory', () => {
     act(() => useSessionUIStore.setState({ availableWorktreesByProject: new Map([['/project', [worktree]]]) }));
     act(() => root.render(<LifecycleProbe isVSCode={false} />));
 
     expect(state.globalRefreshes).toBe(0);
     expect(state.demands).toHaveLength(1);
-    expect(state.demands[0]?.directories).toEqual(['/project', '/worktree']);
+    // The known worktree is topology, not demand: it is never bootstrapped by being known.
+    expect(state.demands[0]?.directories).toEqual(['/project']);
     expect(state.directoryRefreshes).toEqual([]);
     expect(state.subscriptions).toBe(1);
     expect(state.cleanupInputs.at(-1)).toEqual({ enabled: true, hasAuthoritativeGlobalSessions: true, sessionCount: 0, sessions: [] });
+  });
+
+  test('refreshes a newly discovered SDK-only sandbox without bootstrapping the topology', () => {
+    act(() => root.render(<LifecycleProbe isVSCode={false} />));
+    act(() => useGlobalSyncStore.setState({
+      projects: [{
+        id: 'opencode-project',
+        worktree: '/project',
+        sandboxes: ['/sandbox/independent'],
+        time: { created: 1, updated: 1 },
+      }],
+    }));
+
+    expect(state.demands).toHaveLength(1);
+    expect(state.demands[0]?.directories).toEqual(['/project']);
+    expect(state.directoryRefreshes).toEqual([['/sandbox/independent']]);
   });
 
   test('refreshes every VS Code directory on first mount and only topology additions afterward', () => {
@@ -161,6 +180,18 @@ describe('useSessionListSync', () => {
     expect(state.globalRefreshes).toBe(0);
     expect(state.subscriptions).toBe(2);
     expect(state.unsubscriptions).toBe(1);
+  });
+
+  test('head updates to visible arrays never advance the authoritative cleanup snapshot', () => {
+    act(() => root.render(<LifecycleProbe isVSCode={false} />));
+    const baseline = state.cleanupInputs.at(-1)?.sessions;
+    globalSessions.activeSessions = [];
+    globalSessions.archivedSessions = [];
+    act(() => root.render(<LifecycleProbe isVSCode={false} />));
+    expect(state.cleanupInputs.at(-1)?.sessions).toBe(baseline);
+    globalSessions.authoritativeSessions = [];
+    act(() => root.render(<LifecycleProbe isVSCode={false} />));
+    expect(state.cleanupInputs.at(-1)?.sessions).not.toBe(baseline);
   });
 
   test('cancels a pending control-event refresh before a layout remount', async () => {

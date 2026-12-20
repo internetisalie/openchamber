@@ -42,16 +42,30 @@ describe('OpenCode upgrade capability', () => {
     });
   });
 
-  it('allows OpenCode to upgrade a managed non-bundled binary', () => {
+  it('leaves a binary pinned by the policy file to the administrator', () => {
+    expect(resolveOpenCodeUpgradeCapability({
+      isExternal: false,
+      hasManagedProcess: true,
+      activeBinary: '/opt/acme/opencode',
+      isBundledBinary: () => false,
+      pinnedByPolicy: true,
+    })).toEqual({
+      supported: false,
+      manager: 'administrator',
+      reason: 'policy',
+    });
+  });
+
+  it('requires manual replacement of a managed non-bundled fork binary', () => {
     expect(resolveOpenCodeUpgradeCapability({
       isExternal: false,
       hasManagedProcess: true,
       activeBinary: '/Users/alice/.opencode/bin/opencode',
       isBundledBinary: () => false,
     })).toEqual({
-      supported: true,
-      manager: 'opencode',
-      reason: null,
+      supported: false,
+      manager: 'administrator',
+      reason: 'manual-install',
     });
   });
 });

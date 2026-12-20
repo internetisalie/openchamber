@@ -1,6 +1,6 @@
 import React from 'react';
-import type { Session } from '@opencode-ai/sdk/v2';
-import { useAllLiveSessions } from '@/sync/sync-context';
+import type { Session } from '@/lib/opencode/model';
+import { useLiveSessionsExcluding } from '@/sync/sync-context';
 import {
   EMPTY_SESSION_ORDER_RANKS,
   orderSessionsByLifecycleScopes,
@@ -8,64 +8,81 @@ import {
 } from '@/sync/session-ordering';
 import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import { useSessionPinnedStore } from '@/stores/useSessionPinnedStore';
-import { useGlobalSessionStatusStore } from '@/sync/global-session-status';
 import { resolveGlobalSessionDirectory } from '@/stores/useGlobalSessionsStore';
-import { deriveRecentSessions } from '../recent/activitySections';
-import { normalizePath } from '../utils';
-import { isChatDirectoryPath } from '@/lib/chatDirectories';
+import { isVSCodeWithoutWorkspace } from '@/lib/vscodeBootstrap';
+import { getSessionAdmissionScope, isGlobalSessionTarget, isSessionChatDirectory, isSessionTargetAdmitted, type SessionAdmissionClassification, type SessionAdmissionScope } from '@/sync/session-admission-rule';
+import { useChatsRoot } from '@/hooks/useChatsRoot';
+import { useSpaceArchivesStore } from '@/lib/spaces/space-archives';
+import type { WorktreeMetadata } from '@/types/worktree';
 import { isBtwSession } from '@/lib/sessionBtwMetadata';
+import { resolveSessionNestingParentId } from '@/lib/sessionWorkLineage';
 import type { GlobalSessionStructure } from '@/stores/globalSessionStructure';
 import { countSyncPerformance } from '@/sync/performance-diagnostics';
+import type { SessionNode } from '../types';
+import { isSessionArchived } from '@/lib/sessionArchive';
 
 type ProjectSidebarActiveSessionsArgs = {
   globalActiveSessions: Session[];
   liveSessions: Session[];
   knownDirectories: Set<string>;
   isVSCode: boolean;
+  admissionScope?: SessionAdmissionScope;
+  classification?: SessionAdmissionClassification;
 };
 
 type SidebarSessionPartitions = {
   projectSessions: Session[];
   chatSessions: Session[];
+  globalSessions: Session[];
 };
 
-const parentIdOf = (session: Session): string | null => {
-  // SAFETY: OpenCode session payloads expose parentID although the SDK base Session omits it.
-  return (session as Session & { parentID?: string | null }).parentID ?? null;
-};
+// A row nests under its subagent parent or under the session it grew out of
+// (an auto-review, a `/btw` side conversation), see `lib/sessionWorkLineage`.
+const nestingParentResolver = (sessionById: ReadonlyMap<string, Session>) => (
+  (session: Session): string | null => resolveSessionNestingParentId(session, (id) => sessionById.get(id))
+);
 
 // This boundary owns session visibility before Recent or projects take
 // ownership. Temporary /btw forks never leak into any sidebar projection.
 export const partitionSidebarSessions = (
   sessions: readonly Session[],
   isVSCode: boolean,
+  classifyGlobalSessions = false,
+  admissionScope: SessionAdmissionScope = isVSCode ? 'vscode' : getSessionAdmissionScope(),
+  classification?: SessionAdmissionClassification,
 ): SidebarSessionPartitions => {
   const projectSessions: Session[] = [];
   const chatSessions: Session[] = [];
+  const globalSessions: Session[] = [];
+  const excludeChats = isVSCode && !isVSCodeWithoutWorkspace();
   for (const session of sessions) {
     if (isBtwSession(session)) continue;
-    if (isChatDirectoryPath(session.directory)) {
-      if (isVSCode) continue;
+    if (isSessionChatDirectory(session.directory, classification)) {
+      if (excludeChats) continue;
       chatSessions.push(session);
+      continue;
+    }
+    if (!isVSCode && classifyGlobalSessions && isGlobalSessionTarget({ directory: resolveGlobalSessionDirectory(session), session }, admissionScope, classification)) {
+      globalSessions.push(session);
       continue;
     }
     projectSessions.push(session);
   }
-  return { projectSessions, chatSessions };
+  return { projectSessions, chatSessions, globalSessions };
 };
 
-const EMPTY_ACTIVE_SESSION_IDS: ReadonlySet<string> = new Set();
 
-const isKnownActiveSessionDirectory = (
+const EMPTY_WORKTREES = new Map<string, WorktreeMetadata[]>();
+
+const isVisibleSession = (
   session: Session,
   knownDirectories: Set<string>,
   isVSCode: boolean,
+  scope: SessionAdmissionScope,
+  classification?: SessionAdmissionClassification,
 ): boolean => {
-  if (session.time?.archived) return true;
-  const directory = normalizePath(resolveGlobalSessionDirectory(session))?.toLowerCase();
-  if (!directory) return !isVSCode;
-  if (knownDirectories.size === 0) return !isVSCode;
-  return knownDirectories.has(directory);
+  if (isVSCode && !isVSCodeWithoutWorkspace() && isSessionChatDirectory(session.directory, classification)) return false;
+  return isSessionTargetAdmitted({ directory: resolveGlobalSessionDirectory(session), session }, [], EMPTY_WORKTREES, isVSCode ? 'vscode' : scope, knownDirectories, classification);
 };
 
 // Global sessions provide complete sidebar coverage; initialized directory
@@ -75,17 +92,20 @@ export const projectSidebarActiveSessions = ({
   liveSessions,
   knownDirectories,
   isVSCode,
+  admissionScope = isVSCode ? 'vscode' : getSessionAdmissionScope(),
+  classification,
 }: ProjectSidebarActiveSessionsArgs): Session[] => {
   const sessions = [...globalActiveSessions];
   const knownIds = new Set(globalActiveSessions.map((session) => session.id));
+  const knownDirectoryKeys = new Set([...knownDirectories].map((directory) => isVSCode ? directory.toLowerCase() : directory));
 
   for (const session of liveSessions) {
     if (knownIds.has(session.id)) continue;
     sessions.push(session);
   }
 
-  return partitionSidebarSessions(sessions, isVSCode).projectSessions
-    .filter((session) => isKnownActiveSessionDirectory(session, knownDirectories, isVSCode));
+  return partitionSidebarSessions(sessions, isVSCode, admissionScope === 'full-app', admissionScope, classification).projectSessions
+    .filter((session) => isVisibleSession(session, knownDirectoryKeys, isVSCode, admissionScope, classification));
 };
 
 export const projectSidebarCollection = (args: ProjectSidebarActiveSessionsArgs): Session[] => {
@@ -126,6 +146,29 @@ export const getDescendantIds = (
   return descendants;
 };
 
+// Recent and managed Chats render their rows from this tree, and the row's
+// archive/delete actions collect descendants from it as well. Building it to
+// full depth here keeps a grandchild reachable everywhere: a projection that
+// stopped at direct children rendered correctly but left grandchildren active
+// after their root was archived. Archived children are cut at every depth,
+// as they were for direct children before.
+export const buildActiveSessionNode = (
+  childrenMap: ReadonlyMap<string, readonly Session[]>,
+  session: Session,
+): SessionNode => {
+  const visited = new Set<string>([session.id]);
+  const build = (current: Session): SessionNode => ({
+    session: current,
+    children: (childrenMap.get(current.id) ?? []).flatMap((child) => {
+      if (isSessionArchived(child) || visited.has(child.id)) return [];
+      visited.add(child.id);
+      return [build(child)];
+    }),
+    worktree: null,
+  });
+  return build(session);
+};
+
 type SidebarSessionProjectionArgs = ProjectSidebarActiveSessionsArgs & {
   pinnedSessionIds: Set<string>;
   sessionOrderRanks: ReadonlyMap<string, number>;
@@ -142,32 +185,23 @@ const buildSidebarSessionStructure = ({
   knownDirectories,
   isVSCode,
   globalStructure,
+  admissionScope = isVSCode ? 'vscode' : getSessionAdmissionScope(),
+  classification,
 }: SidebarSessionStructureArgs) => {
   countSyncPerformance('sidebarStructureBuilds');
   const indexedGlobalSessions = globalActiveSessions ?? [];
   const visibleSessions = mergeSidebarSessionSources(indexedGlobalSessions, liveSessions);
-  const partition = partitionSidebarSessions(visibleSessions, isVSCode);
-  const projectSessions = partition.projectSessions
-    .filter((session) => isKnownActiveSessionDirectory(session, knownDirectories, isVSCode));
-  const sessions = [...projectSessions, ...partition.chatSessions];
-  const sessionById = new Map(sessions.map((session) => [session.id, session]));
-  const projectSessionIds = new Set(projectSessions.map((session) => session.id));
-  const indexedRootIds = globalStructure?.activeRootIds ?? [];
-  const indexedRootIdSet = new Set(indexedRootIds);
-  const rootSessions = [
-    ...indexedRootIds.flatMap((sessionId) => {
-      if (!projectSessionIds.has(sessionId)) return [];
-      const session = sessionById.get(sessionId);
-      return session ? [session] : [];
-    }),
-    ...projectSessions.filter((session) => (
-      !indexedRootIdSet.has(session.id) && !parentIdOf(session)
-    )),
-  ];
+  const partition = partitionSidebarSessions(
+    visibleSessions.filter((session) => isVisibleSession(session, knownDirectories, isVSCode, admissionScope, classification)),
+    isVSCode, admissionScope === 'full-app', admissionScope, classification,
+  );
+  const projectSessions = partition.projectSessions;
+  const sessions = [...projectSessions, ...partition.chatSessions, ...partition.globalSessions];
+  const sessionById = new Map(visibleSessions.map((session) => [session.id, session]));
   return {
     chatSessionIds: new Set(partition.chatSessions.map((session) => session.id)),
+    globalSessionIds: new Set(partition.globalSessions.map((session) => session.id)),
     projectSessions,
-    rootSessions,
     sessionById,
     sessions,
     hierarchy: globalStructure ? {
@@ -176,6 +210,8 @@ const buildSidebarSessionStructure = ({
     } : undefined,
   };
 };
+
+const EMPTY_PINNED_SESSION_IDS = new Set<string>();
 
 const orderSidebarSessionStructure = (
   structure: ReturnType<typeof buildSidebarSessionStructure>,
@@ -189,16 +225,24 @@ const orderSidebarSessionStructure = (
     structure.hierarchy,
   );
   const childrenMap = new Map<string, Session[]>();
+  const nestingParentOf = nestingParentResolver(structure.sessionById);
   for (const session of orderedSessions) {
-    const parentID = parentIdOf(session);
+    const parentID = nestingParentOf(session);
     if (!parentID) continue;
     const siblings = childrenMap.get(parentID) ?? [];
     siblings.push(session);
     childrenMap.set(parentID, siblings);
   }
+  const chatSessions: Session[] = [];
+  const globalSessions: Session[] = [];
+  for (const session of orderedSessions) {
+    if (structure.chatSessionIds.has(session.id)) chatSessions.push(session);
+    else if (structure.globalSessionIds.has(session.id)) globalSessions.push(session);
+  }
   return {
-    chatSessions: orderedSessions.filter((session) => structure.chatSessionIds.has(session.id)),
+    chatSessions,
     childrenMap,
+    globalSessions,
     orderedSessions,
   };
 };
@@ -210,17 +254,22 @@ export const buildSidebarSessionProjection = ({
   isVSCode,
   pinnedSessionIds,
   sessionOrderRanks,
+  admissionScope,
+  classification,
 }: SidebarSessionProjectionArgs) => {
   const structure = buildSidebarSessionStructure({
     globalActiveSessions,
     liveSessions,
     knownDirectories,
     isVSCode,
+    admissionScope,
+    classification,
   });
   const ordering = orderSidebarSessionStructure(structure, pinnedSessionIds, sessionOrderRanks);
+  const projectSessionIds = new Set(structure.projectSessions.map((session) => session.id));
   return {
     ...ordering,
-    projectSessions: structure.projectSessions,
+    projectSessions: ordering.orderedSessions.filter((session) => projectSessionIds.has(session.id)),
     sessionById: structure.sessionById,
   };
 };
@@ -241,30 +290,59 @@ export const useSessionProjectCollection = ({
 }: UseSessionProjectCollectionArgs) => {
   const globalActiveSessions = useGlobalSessionsStore((state) => state.activeSessions);
   const globalStructure = useGlobalSessionsStore((state) => state.structure);
-  const archivedSessions = useGlobalSessionsStore((state) => state.archivedSessions);
+  const rawArchivedSessions = useGlobalSessionsStore((state) => state.archivedSessions);
+  const admissionScope = isVSCode ? 'vscode' : getSessionAdmissionScope();
+  const chatsRoot = useChatsRoot();
+  const spaceArchives = useSpaceArchivesStore((state) => state.byDirectory);
+  const classification = React.useMemo(() => ({ chatsRoot, spaceArchives }), [chatsRoot, spaceArchives]);
+  const archivedSessions = React.useMemo(() => {
+    const known = new Set([...knownDirectories].map((directory) => isVSCode ? directory.toLowerCase() : directory));
+    return rawArchivedSessions.filter((session) => (
+      isVisibleSession(session, known, isVSCode, admissionScope, classification)
+    ));
+  }, [admissionScope, classification, isVSCode, knownDirectories, rawArchivedSessions]);
   const hasAuthoritativeGlobalSessions = useGlobalSessionsStore((state) => state.status === 'ready');
-  const liveSessions = useAllLiveSessions();
   const pinnedSessionIds = useSessionPinnedStore((state) => state.ids);
   const sessionOrderRanks = useSessionOrderingStore(React.useCallback(
     (state) => isVisible ? state.rankById : EMPTY_SESSION_ORDER_RANKS,
     [isVisible],
   ));
+  const globalSessionIds = React.useMemo(
+    () => new Set([...globalActiveSessions, ...rawArchivedSessions].map((session) => session.id)),
+    [globalActiveSessions, rawArchivedSessions],
+  );
+  // Only the live sessions the global cache does not hold yet: the merge drops
+  // a covered session's live copy, so its live bumps (`time.updated` on every
+  // streamed step) neither re-render the sidebar nor rebuild the structure.
+  const liveGapSessions = useLiveSessionsExcluding(globalSessionIds);
   const structure = React.useMemo(() => buildSidebarSessionStructure({
     globalActiveSessions,
     globalStructure,
-    liveSessions,
+    liveSessions: liveGapSessions,
     knownDirectories,
     isVSCode,
-  }), [globalActiveSessions, globalStructure, isVSCode, knownDirectories, liveSessions]);
+    admissionScope,
+    classification,
+  }), [admissionScope, classification, globalActiveSessions, globalStructure, isVSCode, knownDirectories, liveGapSessions]);
   const ordering = React.useMemo(
     () => orderSidebarSessionStructure(structure, pinnedSessionIds, sessionOrderRanks),
     [pinnedSessionIds, sessionOrderRanks, structure],
   );
-  const { chatSessions, orderedSessions } = ordering;
-  const sessions = structure.projectSessions;
+  const { chatSessions, globalSessions, orderedSessions } = ordering;
+  // The order a list by time reads: the lifecycle order with no session lifted
+  // for its pin, since pins lead by creation date. Built on first read, and only
+  // when something is pinned.
+  const getTimeOrderedSessions = React.useMemo(() => {
+    let cached: Session[] | null = null;
+    return (): readonly Session[] => {
+      if (pinnedSessionIds.size === 0) return orderedSessions;
+      cached ??= orderSidebarSessionStructure(structure, EMPTY_PINNED_SESSION_IDS, sessionOrderRanks).orderedSessions;
+      return cached;
+    };
+  }, [orderedSessions, pinnedSessionIds, sessionOrderRanks, structure]);
   const sessionById = React.useMemo(() => new Map(
-    [...structure.sessions, ...archivedSessions].map((session) => [session.id, session]),
-  ), [archivedSessions, structure.sessions]);
+    [...structure.sessionById.values(), ...rawArchivedSessions].map((session) => [session.id, session]),
+  ), [rawArchivedSessions, structure.sessionById]);
   const childrenMap = React.useMemo(() => {
     const children = new Map(ordering.childrenMap);
     for (const session of archivedSessions) {
@@ -278,9 +356,35 @@ export const useSessionProjectCollection = ({
     }
     return children;
   }, [archivedSessions, ordering.childrenMap]);
+  // A missing parent may temporarily leave its child as a root. Once either
+  // the active or archived cache supplies that parent, the child is no longer
+  // a root in its own project bucket.
+  const nestedSessionIds = React.useMemo(() => {
+    const nested = new Set<string>();
+    for (const [parentId, children] of childrenMap) {
+      if (!sessionById.has(parentId)) continue;
+      for (const child of children) nested.add(child.id);
+    }
+    return nested;
+  }, [childrenMap, sessionById]);
+  const projectSessionIds = React.useMemo(
+    () => new Set(structure.projectSessions.map((session) => session.id)),
+    [structure.projectSessions],
+  );
+  const sessions = React.useMemo(
+    () => orderedSessions.filter((session) => projectSessionIds.has(session.id)),
+    [orderedSessions, projectSessionIds],
+  );
+  const rootSessions = React.useMemo(
+    () => sessions.filter((session) => !nestedSessionIds.has(session.id)),
+    [nestedSessionIds, sessions],
+  );
   const getDescendantIdsForAction = React.useCallback(
     (sessionId: string, options: { includeArchived: boolean }) => getDescendantIds(childrenMap, sessionId)
-      .filter((id) => options.includeArchived || !sessionById.get(id)?.time?.archived),
+      .filter((id) => {
+        const session = sessionById.get(id);
+        return options.includeArchived || !session || !isSessionArchived(session);
+      }),
     [childrenMap, sessionById],
   );
 
@@ -289,47 +393,15 @@ export const useSessionProjectCollection = ({
     childrenMap,
     chatSessions,
     getDescendantIds: getDescendantIdsForAction,
+    globalSessions,
     hasAuthoritativeGlobalSessions,
-    liveSessions,
+    nestedSessionIds,
     orderedSessions,
+    getTimeOrderedSessions,
     pinnedSessionIds,
     sessionOrderRanks,
     sessions,
-    rootSessions: structure.rootSessions,
+    rootSessions,
+    sessionById,
   };
-};
-
-type UseRecentSessionCollectionArgs = {
-  enabled: boolean;
-  isVSCode: boolean;
-  pinnedSessionIds: Set<string>;
-  sessionOrderRanks: ReadonlyMap<string, number>;
-  sessions: Session[];
-};
-
-// Recent is a separate high-frequency collection view. Its active membership
-// never participates in project ownership or project section projection.
-export const useRecentSessionCollection = ({
-  enabled,
-  isVSCode,
-  pinnedSessionIds,
-  sessionOrderRanks,
-  sessions,
-}: UseRecentSessionCollectionArgs): Session[] => {
-  const activeSessionIdSet = useGlobalSessionStatusStore(
-    React.useCallback(
-      (state) => enabled && !isVSCode ? state.activeSessionIds : EMPTY_ACTIVE_SESSION_IDS,
-      [enabled, isVSCode],
-    ),
-  );
-
-  return React.useMemo(() => {
-    if (!enabled || isVSCode) return [];
-    countSyncPerformance('recentCandidatesVisited', sessions.length);
-    return orderSessionsByLifecycleScopes(
-      deriveRecentSessions(sessions, activeSessionIdSet),
-      pinnedSessionIds,
-      sessionOrderRanks,
-    );
-  }, [activeSessionIdSet, enabled, isVSCode, pinnedSessionIds, sessionOrderRanks, sessions]);
 };

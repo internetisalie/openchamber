@@ -1,197 +1,78 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { registerOpenCodeRoutes } from './routes.js';
 
-const originalFetch = globalThis.fetch;
-
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
-
-const jsonResponse = (payload, status = 200) => new Response(JSON.stringify(payload), {
-  status,
-  headers: { 'Content-Type': 'application/json' },
-});
-
-const supportedCapability = { supported: true, manager: 'opencode', reason: null };
-
-const createApp = (overrides = {}) => {
-  const app = express();
-  app.use(express.json());
-  const dependencies = {
-    getOpenCodeUpgradeCapability: () => ({
-      supported: false,
-      manager: 'openchamber',
-      reason: 'bundled',
-    }),
-    buildOpenCodeUrl: (pathname) => `http://127.0.0.1:4096${pathname}`,
-    getOpenCodeAuthHeaders: () => ({}),
-    refreshOpenCodeAfterConfigChange: vi.fn(async () => {}),
-    ...overrides,
-  };
-  registerOpenCodeRoutes(app, dependencies);
-  return { app, dependencies };
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+const createApp = () => {
+  const app = express(); app.use(express.json());
+  const replace = vi.fn(async () => { throw new Error('Replacement attempted'); });
+  registerOpenCodeRoutes(app, {
+    getOpenCodeUpgradeCapability: () => ({ supported: false, manager: 'administrator', reason: 'manual-install' }),
+    getOpenCodeCompatibility: async () => ({ canInstall: true }),
+    installOpenCodeV2: replace, upgradeOpenCodeCli: replace,
+    buildOpenCodeUrl: () => 'http://127.0.0.1:4096/api/info', getOpenCodeAuthHeaders: () => ({}),
+  });
+  return { app, replace };
 };
 
-describe('OpenCode upgrade routes', () => {
-  it('fails closed without contacting the bundled OpenCode updater', async () => {
-    globalThis.fetch = vi.fn();
-    const { app } = createApp();
+it.each(['/api/opencode/upgrade', '/api/opencode/install-v2'])('refuses direct %s requests without invoking an installer', async (route) => {
+  const { app, replace } = createApp();
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  const result = await request(app).post(route).send({ force: true, version: 'latest' }).expect(409);
+  expect(result.body.code).toBe('FORK_MANUAL_UPDATE_REQUIRED');
+  expect(replace).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
 
-    await request(app)
-      .post('/api/opencode/upgrade')
-      .send({})
-      .expect(409, {
-        success: false,
-        code: 'OPENCODE_UPGRADE_MANAGED_BY_OPENCHAMBER',
-        error: 'OpenCode is bundled with OpenChamber Desktop and updates with the app.',
-      });
+it('checks the OpenCode fork and compares numbered revisions', async () => {
+  vi.stubEnv('OPENCHAMBER_DISABLE_UPDATES', '');
+  vi.stubEnv('OPENCODE_DISABLE_AUTOUPDATE', '');
+  const fetch = vi.fn(async (url) => Response.json(String(url).endsWith('/api/info')
+    ? { version: '2.0.32-internetisalie.1' }
+    : { tag_name: 'v2.0.32-internetisalie.2', draft: false, prerelease: false }));
+  vi.stubGlobal('fetch', fetch);
+  const { app } = createApp();
+  const result = await request(app).get('/api/opencode/upgrade-status').expect(200);
+  expect(result.body).toMatchObject({ available: true, latestVersion: '2.0.32-internetisalie.2', upgrade: { supported: false } });
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['http://127.0.0.1:4096/api/info', 'https://api.github.com/repos/internetisalie/opencode/releases/latest']);
+});
 
-    expect(globalThis.fetch).not.toHaveBeenCalled();
-  });
-
-  it('reports bundled update ownership through the capability contract', async () => {
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ healthy: true, version: '1.18.8' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    }));
-    const { app } = createApp();
-
-    const response = await request(app)
-      .get('/api/opencode/upgrade-status')
-      .expect(200);
-
-    expect(response.body).toEqual({
-      available: false,
-      currentVersion: '1.18.8',
-      latestVersion: null,
-      upgrade: {
-        supported: false,
-        manager: 'openchamber',
-        reason: 'bundled',
-      },
+it.each([
+  ['/api/opencode/upgrade-status', 'available'],
+  ['/api/opencode/version', 'version'],
+])('answers %s when OpenCode accepts the request but never responds', async (route, field) => {
+  vi.stubEnv('OPENCHAMBER_DISABLE_UPDATES', '');
+  vi.stubEnv('OPENCODE_DISABLE_AUTOUPDATE', '');
+  vi.stubGlobal('fetch', vi.fn((url, init) => {
+    if (!String(url).endsWith('/api/info')) return Promise.resolve(Response.json({ tag_name: 'v2.0.32-internetisalie.2', draft: false, prerelease: false }));
+    return new Promise((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true });
     });
-  });
+  }));
+  const { app } = createApp();
+  const response = await request(app).get(route).timeout({ deadline: 5_000 }).expect(500);
+  expect(response.body).toEqual({ [field]: null, error: expect.any(String) });
+  expect(response.body.error).not.toBe('');
+});
 
-  it('names the latest release as the upgrade target when the caller sends none', async () => {
-    const requests = [];
-    globalThis.fetch = vi.fn(async (url, init) => {
-      requests.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
-      if (String(url).includes('registry.npmjs.org')) {
-        return jsonResponse({ version: '1.18.23' });
-      }
-      if (String(url).includes('api.github.com')) {
-        return jsonResponse({ tag_name: 'v1.18.23' });
-      }
-      return jsonResponse({ success: true, version: '1.18.23' });
-    });
-    const { app } = createApp({ getOpenCodeUpgradeCapability: () => supportedCapability });
+it.each(['OPENCHAMBER_DISABLE_UPDATES', 'OPENCODE_DISABLE_AUTOUPDATE'])('honors %s without a release request', async (flag) => {
+  vi.stubEnv(flag, '1');
+  const fetch = vi.fn(async () => Response.json({ version: '2.0.32-internetisalie.1' }));
+  vi.stubGlobal('fetch', fetch);
+  const { app } = createApp();
+  const result = await request(app).get('/api/opencode/upgrade-status').expect(200);
+  expect(result.body).toMatchObject({ available: false, latestVersion: null });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 
-    await request(app)
-      .post('/api/opencode/upgrade')
-      .send({})
-      .expect(200, { success: true, version: '1.18.23', restarted: true });
-
-    const upgradeRequest = requests.find((entry) => entry.url.includes('/global/upgrade'));
-    expect(upgradeRequest?.body).toEqual({ target: '1.18.23' });
-  });
-
-  it('keeps an explicitly requested target instead of resolving the latest release', async () => {
-    const requests = [];
-    globalThis.fetch = vi.fn(async (url, init) => {
-      requests.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
-      return jsonResponse({ success: true, version: '1.18.20' });
-    });
-    const { app } = createApp({ getOpenCodeUpgradeCapability: () => supportedCapability });
-
-    await request(app)
-      .post('/api/opencode/upgrade')
-      .send({ target: '1.18.20' })
-      .expect(200);
-
-    expect(requests).toHaveLength(1);
-    expect(requests[0].url).toContain('/global/upgrade');
-    expect(requests[0].body).toEqual({ target: '1.18.20' });
-  });
-
-  it('fails without calling the updater when the latest release cannot be resolved', async () => {
-    globalThis.fetch = vi.fn(async (url) => {
-      if (String(url).includes('/global/upgrade')) {
-        throw new Error('the updater must not be called without a target');
-      }
-      return new Response('nope', { status: 503 });
-    });
-    const { app, dependencies } = createApp({ getOpenCodeUpgradeCapability: () => supportedCapability });
-
-    const response = await request(app)
-      .post('/api/opencode/upgrade')
-      .send({})
-      .expect(502);
-
-    expect(response.body.success).toBe(false);
-    expect(response.body.code).toBe('OPENCODE_UPGRADE_TARGET_UNRESOLVED');
-    expect(response.body.error).toContain('Could not determine which OpenCode version to install');
-    expect(dependencies.refreshOpenCodeAfterConfigChange).not.toHaveBeenCalled();
-  });
-
-  it('surfaces the rejection OpenCode reported instead of the bare HTTP status', async () => {
-    globalThis.fetch = vi.fn(async (url) => {
-      if (String(url).includes('/global/upgrade')) {
-        return jsonResponse(
-          { name: 'BadRequest', data: { message: 'Expected a semantic version', kind: 'Payload' } },
-          400,
-        );
-      }
-      return jsonResponse({ version: '1.18.23' });
-    });
-    const { app } = createApp({ getOpenCodeUpgradeCapability: () => supportedCapability });
-
-    await request(app)
-      .post('/api/opencode/upgrade')
-      .send({})
-      .expect(400, { success: false, error: 'Expected a semantic version' });
-  });
-
-  it('serializes supported upgrades and preserves the in-flight lock', async () => {
-    let releaseUpgrade;
-    const upstreamResponse = new Promise((resolve) => {
-      releaseUpgrade = () => resolve(jsonResponse({ success: true, version: '1.18.9' }));
-    });
-    const upgradeCalls = vi.fn();
-    globalThis.fetch = vi.fn((url) => {
-      if (String(url).includes('/global/upgrade')) {
-        upgradeCalls();
-        return upstreamResponse;
-      }
-      return Promise.resolve(jsonResponse({ version: '1.18.9' }));
-    });
-    const { app, dependencies } = createApp({ getOpenCodeUpgradeCapability: () => supportedCapability });
-
-    const first = request(app)
-      .post('/api/opencode/upgrade')
-      .send({})
-      .expect(200, {
-        success: true,
-        version: '1.18.9',
-        restarted: true,
-      })
-      .then((response) => response);
-    await vi.waitFor(() => {
-      expect(upgradeCalls).toHaveBeenCalledTimes(1);
-    });
-
-    await request(app)
-      .post('/api/opencode/upgrade')
-      .send({})
-      .expect(409, {
-        success: false,
-        code: 'OPENCODE_UPGRADE_IN_PROGRESS',
-        error: 'An OpenCode upgrade is already in progress.',
-      });
-
-    releaseUpgrade();
-    await first;
-    expect(dependencies.refreshOpenCodeAfterConfigChange).toHaveBeenCalledTimes(1);
-  });
+it('preserves unknown status when the fork feed fails', async () => {
+  vi.stubEnv('OPENCHAMBER_DISABLE_UPDATES', '');
+  vi.stubEnv('OPENCODE_DISABLE_AUTOUPDATE', '');
+  vi.stubGlobal('fetch', async (url) => String(url).endsWith('/api/info')
+    ? Response.json({ version: '2.0.32-internetisalie.1' }) : new Response('', { status: 404 }));
+  const { app } = createApp();
+  const result = await request(app).get('/api/opencode/upgrade-status').expect(500);
+  expect(result.body.available).toBeNull();
 });

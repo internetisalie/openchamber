@@ -1,5 +1,6 @@
-import type { Session } from '@opencode-ai/sdk/v2';
-import { normalizePath } from '@/lib/pathNormalization';
+import type { Project as OpenCodeProject, Session } from '@/lib/opencode/model';
+import { getNormalizedParentDirectory, normalizePath } from '@/lib/pathNormalization';
+import type { SpaceMark } from '@/lib/spaces/spaces-store';
 
 type Project = {
   id: string;
@@ -10,12 +11,34 @@ type Worktree = {
   path: string;
 };
 
+type SessionProjectMetadata = {
+  id?: string | null;
+  worktree?: string | null;
+};
+
+export type SessionOwnershipRecord = Session & {
+  directory?: string | null;
+  projectID?: string | null;
+  project?: SessionProjectMetadata | null;
+};
+
+type AuthoritativeOpenCodeProject = Pick<OpenCodeProject, 'id' | 'worktree'>;
+
 export type DirectoryOwner = {
   projectId: string;
   projectRoot: string;
   scopeDirectory: string;
-  kind: 'project' | 'worktree';
+  kind: 'project' | 'worktree' | 'space' | 'sandbox';
+  /** The isolated space that owns the scope, for `kind: 'space'`. */
+  spaceId?: string;
 };
+
+const ownerKindRank = {
+  project: 3,
+  space: 2,
+  worktree: 1,
+  sandbox: 0,
+} satisfies Record<DirectoryOwner['kind'], number>;
 
 export type SessionOwnershipIndex = {
   bySessionId: Map<string, DirectoryOwner>;
@@ -28,7 +51,7 @@ export type SessionOwnershipIndex = {
 const shouldReplaceOwner = (existing: DirectoryOwner | undefined, candidate: DirectoryOwner): boolean => {
   if (!existing) return true;
   if (candidate.kind !== existing.kind) {
-    return candidate.kind === 'project';
+    return ownerKindRank[candidate.kind] > ownerKindRank[existing.kind];
   }
   if (candidate.projectRoot.length !== existing.projectRoot.length) {
     return candidate.projectRoot.length > existing.projectRoot.length;
@@ -42,31 +65,23 @@ const setOwner = (owners: Map<string, DirectoryOwner>, directory: string, candid
   }
 };
 
-const resolveSessionDirectory = (session: Session): string | null => {
-  const record = session as Session & {
-    directory?: string | null;
-    project?: { worktree?: string | null } | null;
-  };
-  return normalizePath(record.directory) ?? normalizePath(record.project?.worktree);
+const resolveSessionDirectory = (session: SessionOwnershipRecord): string | null => {
+  return normalizePath(session.directory) ?? normalizePath(session.project?.worktree);
 };
 
-const getParentDirectory = (directory: string): string | null => {
-  if (directory === '/' || /^[A-Z]:$/.test(directory)) {
-    return null;
-  }
-  const separator = directory.lastIndexOf('/');
-  if (separator < 0) return null;
-  if (separator === 0) return '/';
-  if (separator === 2 && /^[A-Z]:\//.test(directory)) return directory.slice(0, 2);
-  return directory.slice(0, separator);
+const getOpenCodeProjectId = (session: SessionOwnershipRecord): string | null => {
+  return session.projectID || session.project?.id || null;
 };
 
 export const createSessionOwnershipIndex = (
-  sessions: Session[],
+  sessions: SessionOwnershipRecord[],
   projects: Project[],
   availableWorktreesByProject: Map<string, Worktree[]>,
   isVSCode: boolean,
-  archivedSessions: Session[] = [],
+  archivedSessions: SessionOwnershipRecord[] = [],
+  authoritativeProjects: readonly AuthoritativeOpenCodeProject[] = [],
+  workspaceDirectoriesByProject: ReadonlyMap<string, readonly string[]> = new Map(),
+  spaces: readonly SpaceMark[] = [],
 ): SessionOwnershipIndex => {
   const ownerByDirectory = new Map<string, DirectoryOwner>();
   const projectByRoot = new Map<string, Project>();
@@ -87,6 +102,21 @@ export const createSessionOwnershipIndex = (
   }
 
   if (!isVSCode) {
+    for (const [projectPath, workspaceDirectories] of workspaceDirectoriesByProject) {
+      const projectRoot = normalizePath(projectPath);
+      const project = projectRoot ? projectByRoot.get(projectRoot) : undefined;
+      if (!project || !projectRoot) continue;
+      for (const workspaceDirectory of workspaceDirectories) {
+        const directory = normalizePath(workspaceDirectory);
+        if (!directory) continue;
+        setOwner(ownerByDirectory, directory, {
+          projectId: project.id,
+          projectRoot,
+          scopeDirectory: directory,
+          kind: 'sandbox',
+        });
+      }
+    }
     for (const [projectPath, worktrees] of availableWorktreesByProject) {
       const projectRoot = normalizePath(projectPath);
       const project = projectRoot ? projectByRoot.get(projectRoot) : undefined;
@@ -102,6 +132,69 @@ export const createSessionOwnershipIndex = (
         });
       }
     }
+  }
+
+  // An isolated space belongs to the registered project it was made for, as the host resolved
+  // it from the space's label; a space whose project is not registered here owns nothing, so
+  // its sessions stay out of every project, as any session without an owner does. VS Code never
+  // has spaces (decision 16 of the design).
+  if (!isVSCode) {
+    for (const space of spaces) {
+      const projectRoot = normalizePath(space.projectDirectory);
+      const directory = normalizePath(space.directory);
+      const project = projectRoot ? projectByRoot.get(projectRoot) : undefined;
+      if (!project || !projectRoot || !directory) continue;
+      setOwner(ownerByDirectory, directory, {
+        projectId: project.id,
+        projectRoot,
+        scopeDirectory: directory,
+        kind: 'space',
+        spaceId: space.id,
+      });
+    }
+  }
+
+  // OpenCode project IDs are not OpenChamber's path-derived project IDs. Only
+  // project metadata whose canonical worktree is itself a configured root can
+  // bridge the two namespaces. Conflicting metadata stays unresolved.
+  const canonicalOwnerByOpenCodeProjectId = new Map<string, DirectoryOwner | null>();
+  const authoritativeProjectIds = new Set<string>();
+  const registerCanonicalOwner = (openCodeProjectId: string, worktree: string | null | undefined): void => {
+    // `global` is OpenCode's catch-all project, not a real project: every
+    // session whose directory resolves to no configured root (non-git
+    // directories, `C:/`, subagent workspaces) shares it. Bridging it to a
+    // configured root would file those unrelated sessions under whichever
+    // project happens to own the id, so it never gets a canonical owner.
+    if (openCodeProjectId === 'global') return;
+    const canonicalRoot = normalizePath(worktree ?? null);
+    const project = canonicalRoot ? projectByRoot.get(canonicalRoot) : undefined;
+    const candidate = project && canonicalRoot ? {
+      projectId: project.id,
+      projectRoot: canonicalRoot,
+      scopeDirectory: canonicalRoot,
+      kind: 'project' as const,
+    } : null;
+    if (!canonicalOwnerByOpenCodeProjectId.has(openCodeProjectId)) {
+      canonicalOwnerByOpenCodeProjectId.set(openCodeProjectId, candidate);
+      return;
+    }
+    const existing = canonicalOwnerByOpenCodeProjectId.get(openCodeProjectId);
+    if (!existing || !candidate || existing.projectRoot !== candidate.projectRoot) {
+      canonicalOwnerByOpenCodeProjectId.set(openCodeProjectId, null);
+    }
+  };
+
+  for (const project of authoritativeProjects) {
+    if (!project.id) continue;
+    authoritativeProjectIds.add(project.id);
+    registerCanonicalOwner(project.id, project.worktree);
+  }
+  for (const session of [...sessions, ...archivedSessions]) {
+    const openCodeProjectId = session.project?.id;
+    if (!openCodeProjectId || authoritativeProjectIds.has(openCodeProjectId)) continue;
+    const canonicalRoot = normalizePath(session.project?.worktree ?? null);
+    if (!canonicalRoot || !projectByRoot.has(canonicalRoot)) continue;
+    registerCanonicalOwner(openCodeProjectId, session.project?.worktree);
   }
 
   const resolvedOwners = new Map<string, DirectoryOwner | null>();
@@ -133,7 +226,7 @@ export const createSessionOwnershipIndex = (
       visited.push(current);
       owner = ownerByDirectory.get(current) ?? null;
       if (owner) break;
-      current = getParentDirectory(current);
+      current = getNormalizedParentDirectory(current);
     }
     for (const visitedDirectory of visited) {
       resolvedOwners.set(visitedDirectory, owner);
@@ -142,12 +235,16 @@ export const createSessionOwnershipIndex = (
   };
 
   const bucket = (
-    input: Session[],
+    input: SessionOwnershipRecord[],
     target: Map<string, Session[]>,
     scopeTarget?: Map<string, Set<string>>,
   ): void => {
     for (const session of input) {
-      const owner = resolveOwner(resolveSessionDirectory(session));
+      if (!isVSCode && session.projectID === 'global') continue;
+      const exactOwner = resolveOwner(resolveSessionDirectory(session));
+      const owner = exactOwner ?? (!isVSCode
+        ? canonicalOwnerByOpenCodeProjectId.get(getOpenCodeProjectId(session) ?? '') ?? null
+        : null);
       if (!owner) continue;
       bySessionId.set(session.id, owner);
       const projectSessions = target.get(owner.projectId);
@@ -167,7 +264,10 @@ export const createSessionOwnershipIndex = (
   };
 
   bucket(sessions, sessionsByProject, sessionsByScope);
-  bucket(archivedSessions, archivedSessionsByProject);
+  // The sidebar's archived buckets hold top-level sessions only: a subsession
+  // belongs to the agent run that spawned it. One archived under an active
+  // parent is listed on the Archive page instead (`isRestorableOnItsOwn`).
+  bucket(archivedSessions.filter((session) => !session.parentID), archivedSessionsByProject);
 
   return {
     bySessionId,
