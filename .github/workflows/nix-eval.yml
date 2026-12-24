@@ -29,8 +29,6 @@ jobs:
             runner: ubuntu-latest
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
-          - system: aarch64-darwin
-            runner: macos-15
     name: nix (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
     steps:
