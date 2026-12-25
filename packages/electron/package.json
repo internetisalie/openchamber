@@ -8,8 +8,8 @@
   "type": "module",
   "main": "./dist-bundle/entry.mjs",
   "opencodeCli": {
-    "version": "2.6.4-internetisalie.3",
-    "sha256": "2a2480a7a56a6fb563671bf9bb32e568d7f2d0ca504ee71276b55638386f5602"
+    "version": "2.6.4-internetisalie.4",
+    "sha256": "a19a5bb0d902ae4e9445cea62feb61abe8591bae16483ca6de4ceb8fca2c8f3f"
   },
   "dependencies": {
     "@openchamber/web": "workspace:*",
