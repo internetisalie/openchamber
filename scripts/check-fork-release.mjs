@@ -72,7 +72,7 @@ export async function checkForkReleaseTag({ tag, appVersion, electronPin, docker
     throw new Error(`Cannot verify OpenCode pin ${nixTag}: ${cause.message}. Retry verification. ${pinStep}`, { cause });
   }
   if (nixTag !== newest) {
-    throw new Error(`${tag} pins OpenCode ${nixTag}. The newest published stable fork release is ${newest}. ${pinStep}`);
+    throw new Error(`${tag} pins OpenCode ${nixTag}. The newest published stable fork release is ${newest}. ${pinStep} If ${newest} must not be used, a release maintainer can mark it as a prerelease on GitHub. Then run this check again.`);
   }
 }
 
