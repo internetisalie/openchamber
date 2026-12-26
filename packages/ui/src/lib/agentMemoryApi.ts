@@ -205,7 +205,7 @@ export const undoAgentMemoryDream = async (
   throw new Error('The memory plugin has no tidy-up to undo');
 };
 
-export interface AgentMemoryTarget {
+interface AgentMemoryTarget {
   scope: AgentMemoryScope;
   projectPath: string | null;
   memoryId: string;

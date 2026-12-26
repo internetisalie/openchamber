@@ -6,7 +6,7 @@
     bun2nix.url = "github:nix-community/bun2nix";
     bun2nix.inputs.nixpkgs.follows = "nixpkgs";
     # Nix builds from the same fork tag that supplies Electron's binary.
-    opencode.url = "github:internetisalie/opencode/v2.6.4-internetisalie.5";
+    opencode.url = "github:internetisalie/opencode/v2.6.4-internetisalie.6";
   };
 
   outputs =
@@ -64,7 +64,7 @@
                     # The fork changed bun.lock after the inherited hashes were measured.
                     hash =
                       {
-                        "v2.6.4-internetisalie.5" = {
+                        "v2.6.4-internetisalie.6" = {
                           x86_64-linux = "sha256-NIGOU/RvzX5hNJmlwGV9EdzEnbcNQlk87ktsfcpYnZE=";
                           aarch64-linux = "sha256-tZ8TGOY2chbJL+cZvNvUeqSrOcRS7V0ZUAnfA8qfIeI=";
                           aarch64-darwin = "sha256-G1tDZHPh7EOPFwSFsoWNXPF20nBoDI0e1XHQF8gfOXs=";
