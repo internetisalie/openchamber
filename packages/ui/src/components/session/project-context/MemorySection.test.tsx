@@ -38,13 +38,38 @@ for (const [name, value] of Object.entries({
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 }
 
-interface Seen { url: string; directory: string | null }
+const globalMemoryUrl = '/api/plugins/opencode-simple-memory/memories?scope=global';
+const projectMemoryUrl = '/api/plugins/opencode-simple-memory/memories?scope=project';
+const memoryReplies = new Map([
+  [globalMemoryUrl, fixtures.globalList],
+  [projectMemoryUrl, fixtures.projectList],
+]);
+const settings = { homeDirectory: '/home/test' };
+
+interface Seen { url: string; method: string; directory: string | null }
 const requests: Seen[] = [];
 const originalFetch = globalThis.fetch;
 globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-  const url = String(input);
-  requests.push({ url, directory: new Headers(init?.headers).get('x-opencode-directory') });
-  return new Response(url.includes('scope=global') ? fixtures.globalList.body : fixtures.projectList.body, { status: 200 });
+  const request = input instanceof Request ? input : null;
+  const url = request?.url ?? String(input);
+  const method = init?.method ?? request?.method ?? 'GET';
+
+  // Store imports read the home and chat folders. The home write is debounced.
+  if (url === '/api/fs/home' && method === 'GET') {
+    return Response.json({ home: settings.homeDirectory, chatsRoot: '/managed/chats' });
+  }
+  if (url === '/api/session-folders' && method === 'GET') {
+    return Response.json({ version: 1, exists: false });
+  }
+  if (url === '/api/config/settings?surface=web' && method === 'PUT' && init?.body === JSON.stringify(settings)) {
+    return Response.json(settings);
+  }
+
+  const headers = new Headers(init?.headers ?? request?.headers);
+  requests.push({ url, method, directory: headers.get('x-opencode-directory') });
+  const reply = method === 'GET' ? memoryReplies.get(url) : undefined;
+  if (!reply) throw new Error(`Unexpected request: ${method} ${url}`);
+  return new Response(reply.body, { status: reply.status });
 }, originalFetch);
 
 const { createRoot } = await import('react-dom/client');
@@ -59,7 +84,6 @@ document.body.append(host);
 const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 beforeEach(() => {
-  requests.length = 0;
   useAgentMemoryStore.getState().reset();
 });
 
@@ -83,16 +107,15 @@ test('opening the tab reads the plugin for the project and labels types as store
   await settle();
   await settle();
 
-  const urls = requests.map((request) => request.url).sort();
-  expect(urls).toEqual([
-    '/api/plugins/opencode-simple-memory/memories?scope=global',
-    '/api/plugins/opencode-simple-memory/memories?scope=project',
-  ]);
-  expect(requests.map((request) => request.directory)).toEqual(['%2Frepo', '%2Frepo']);
-
   const labels = [...host.querySelectorAll('span')].map((element) => element.textContent);
+  const text = host.textContent;
+  await act(async () => root.unmount());
+
+  expect(requests.sort((left, right) => left.url.localeCompare(right.url))).toEqual([
+    { url: globalMemoryUrl, method: 'GET', directory: '%2Frepo' },
+    { url: projectMemoryUrl, method: 'GET', directory: '%2Frepo' },
+  ]);
   expect(labels).toContain('preference');
   expect(labels).toContain('decision');
-  expect(host.textContent).toContain('Prefers tabs');
-  await act(async () => root.unmount());
+  expect(text).toContain('Prefers tabs');
 });
