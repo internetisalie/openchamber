@@ -84,34 +84,103 @@ test('Docker verification rejects bare versions and extra version text', () => {
   }
 });
 
-test('numbered candidate image tags accept the checked-in backend pin', () => {
-  assert.doesNotThrow(() => checkForkReleaseTag({ tag: 'v2.7.2-internetisalie.1-poc.2', appVersion: '2.7.2', electronPin: electron.opencodeCli, dockerfile, nixTag }));
+const stableTag = 'v2.7.2-internetisalie.1';
+const candidateTag = 'v2.7.2-internetisalie.1-poc.2';
+const offline = () => assert.fail('Unexpected GitHub request');
+
+function published(tag) {
+  return { tag_name: tag, draft: false, prerelease: false, published_at: '2026-12-26T02:32:40Z' };
+}
+
+function pages(...responses) {
+  let page = 0;
+  return (url) => {
+    assert.equal(url, `https://api.github.com/repos/internetisalie/opencode/releases?per_page=100&page=${++page}`);
+    return responses[page - 1] ?? Response.json([]);
+  };
+}
+
+test('numbered candidate image tags accept the checked-in backend pin offline', async () => {
+  await checkForkReleaseTag({ tag: candidateTag, appVersion: '2.7.2', electronPin: electron.opencodeCli, dockerfile, nixTag }, offline);
 });
 
-test('production tags reject PoC and dev pins even when both packages agree', () => {
-  const stableTag = 'v2.7.2-internetisalie.1';
-  const candidateTag = 'v2.7.2-internetisalie.1-poc.2';
-  const poc = { ...electron.opencodeCli, version: '2.3.2-internetisalie.42-poc.1' };
-  const pocDockerfile = dockerfile.replace(pin[1], poc.version);
-  assert.doesNotThrow(() => checkForkReleaseTag({ tag: candidateTag, appVersion: '2.7.2', electronPin: poc, dockerfile: pocDockerfile, nixTag: `v${poc.version}` }));
-  assert.throws(() => checkForkReleaseTag({ tag: stableTag, appVersion: '2.7.2', electronPin: poc, dockerfile: pocDockerfile, nixTag: `v${poc.version}` }), /exact stable/);
-  const dev = { ...electron.opencodeCli, version: '2.3.2-internetisalie.dev' };
-  const devDockerfile = dockerfile.replace(pin[1], dev.version);
-  assert.throws(() => checkForkReleaseTag({ tag: stableTag, appVersion: '2.7.2', electronPin: dev, dockerfile: devDockerfile, nixTag: `v${dev.version}` }), /exact stable/);
-  assert.throws(() => checkForkReleaseTag({ tag: candidateTag, appVersion: '2.7.2', electronPin: dev, dockerfile: devDockerfile, nixTag: `v${dev.version}` }), /exact numbered/);
+function checkPin(version, fetchPage, tag = stableTag) {
+  return checkForkReleaseTag({
+    tag, appVersion: '2.7.2', electronPin: { ...electron.opencodeCli, version },
+    dockerfile: dockerfile.replace(pin[1], version), nixTag: `v${version}`,
+  }, fetchPage);
+}
+
+test('production tags reject PoC and dev pins even when both packages agree', async () => {
+  const poc = '2.3.2-internetisalie.42-poc.1';
+  const dev = '2.3.2-internetisalie.dev';
+  await checkPin(poc, offline, candidateTag);
+  await assert.rejects(checkPin(poc, offline), /exact stable/);
+  await assert.rejects(checkPin(dev, offline), /exact stable/);
+  await assert.rejects(checkPin(dev, offline, candidateTag), /exact numbered/);
 });
 
-test('production tag requires an exact stable fork pin and matching nonzero checksum', () => {
+test('production tag requires an exact stable fork pin and matching nonzero checksum', async () => {
   // Fixture metadata only. The Linux release job separately verifies the downloaded artifact.
   const fixture = { version: '2.3.2-internetisalie.42', sha256: sha256('release policy fixture') };
   const fixtureDockerfile = dockerfile.replace(pin[1], fixture.version).replace(pin[2], fixture.sha256);
   const check = (overrides, docker = fixtureDockerfile, tag = 'v2.3.2-internetisalie.42') =>
-    checkForkReleaseTag({ tag: 'v2.7.2-internetisalie.1', appVersion: '2.7.2', electronPin: { ...fixture, ...overrides }, dockerfile: docker, nixTag: tag });
-  assert.doesNotThrow(() => check({}));
-  assert.throws(() => check({ sha256: undefined }), /requires a nonzero SHA-256/);
-  assert.throws(() => check({ sha256: '0'.repeat(64) }), /requires a nonzero SHA-256/);
-  assert.throws(() => check({}, fixtureDockerfile.replace(fixture.sha256, sha256('different'))), /same OpenCode version and SHA-256/);
-  assert.throws(() => check({}, fixtureDockerfile.replace(fixture.version, '2.3.2-internetisalie.43')), /same OpenCode version and SHA-256/);
-  assert.throws(() => check({}, fixtureDockerfile, 'v2.3.2-internetisalie.42-poc.1'), /same OpenCode tag/);
-  assert.throws(() => checkForkReleaseTag({ tag: 'v2.7.3-internetisalie.1', appVersion: '2.7.2', electronPin: fixture, dockerfile: fixtureDockerfile, nixTag: 'v2.3.2-internetisalie.42' }), /Expected a numbered fork tag/);
+    checkForkReleaseTag({ tag: stableTag, appVersion: '2.7.2', electronPin: { ...fixture, ...overrides }, dockerfile: docker, nixTag: tag },
+      pages(Response.json([published('v2.3.2-internetisalie.42')])));
+  await check({});
+  await assert.rejects(check({ sha256: undefined }), /requires a nonzero SHA-256/);
+  await assert.rejects(check({ sha256: '0'.repeat(64) }), /requires a nonzero SHA-256/);
+  await assert.rejects(check({}, fixtureDockerfile.replace(fixture.sha256, sha256('different'))), /same OpenCode version and SHA-256/);
+  await assert.rejects(check({}, fixtureDockerfile.replace(fixture.version, '2.3.2-internetisalie.43')), /same OpenCode version and SHA-256/);
+  await assert.rejects(check({}, fixtureDockerfile, 'v2.3.2-internetisalie.42-poc.1'), /same OpenCode tag/);
+  await assert.rejects(checkPin(fixture.version, offline, 'v2.7.3-internetisalie.1'), /Expected a numbered fork tag/);
+});
+
+test('stable tags reject stale and unpublished pins and name the manual pin PR', async () => {
+  const releases = [published('v2.6.4-internetisalie.5'), published('v2.6.4-internetisalie.6')];
+  for (const version of ['2.6.4-internetisalie.5', '2.6.4-internetisalie.7']) {
+    await assert.rejects(checkPin(version, pages(Response.json(releases))), (error) => {
+      assert.ok(error.message.includes(version));
+      assert.match(error.message, /newest published stable fork release is v2\.6\.4-internetisalie\.6/);
+      assert.match(error.message, /manual OpenChamber pin PR.*internetisalie\/opencode docs\/fork-release\.md/);
+      return true;
+    });
+  }
+});
+
+test('stable tags use the highest numeric version and fork number across all pages', async () => {
+  const list = () => pages(
+    Response.json([published('v2.9.99-internetisalie.99'), published('v2.10.9-internetisalie.99')]),
+    Response.json([published('v2.10.10-internetisalie.9'), published('v2.10.10-internetisalie.10')]),
+    Response.json([published('v2.10.10-internetisalie.2')]),
+  );
+  await checkPin('2.10.10-internetisalie.10', list());
+  await assert.rejects(checkPin('2.10.9-internetisalie.99', list()), /v2\.10\.10-internetisalie\.10/);
+});
+
+test('stable tags ignore drafts, prereleases, PoCs and unrelated or malformed tags', async () => {
+  await checkPin('2.6.4-internetisalie.6', pages(Response.json([
+    published('v2.6.4-internetisalie.6'),
+    { ...published('v2.6.4-internetisalie.7'), draft: true, published_at: null },
+    { ...published('v2.6.4-internetisalie.8'), prerelease: true },
+    published('v2.6.4-internetisalie.9-poc.1'), published('v2.7.0-internetisalie.0'),
+    published('v2.7.0-internetisalie.01'), published('v2.7.0'), published('v3.0.0-internetisalie.1'),
+  ])));
+});
+
+test('stable tags fail closed when verification is unavailable, empty or incomplete', async () => {
+  const current = published('v2.6.4-internetisalie.6');
+  const check = (fetchPage) => checkPin('2.6.4-internetisalie.6', fetchPage);
+  await assert.rejects(check(pages()), /No published stable/);
+  await assert.rejects(check(pages(Response.json([published('v2.6.4-internetisalie.6-poc.1')]))), /No published stable/);
+  await assert.rejects(check(() => { throw new Error('offline'); }), /Cannot verify.*offline.*pin PR/);
+  await assert.rejects(check(pages(Response.json([current]), Response.json([], { status: 403 }))), /page 2 returned HTTP 403/);
+  const gap = Response.json([], { headers: { link: '<https://api.github.com/repos/internetisalie/opencode/releases?page=3>; rel="next"' } });
+  await assert.rejects(check(pages(Response.json([current]), gap)), /Empty intermediate page 2/);
+  await assert.rejects(check(pages(new Response('['))), /Cannot verify/);
+  await assert.rejects(check(pages(Response.json({}))), /Invalid GitHub releases page/);
+  for (const field of ['draft', 'prerelease', 'tag_name', 'published_at']) {
+    const malformed = { ...published('v2.6.4-internetisalie.7'), [field]: undefined };
+    await assert.rejects(check(pages(Response.json([current, malformed]))), new RegExp(`Cannot verify.*${field}`));
+  }
 });
