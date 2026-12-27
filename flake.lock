@@ -81,16 +81,16 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1798251274,
-        "narHash": "sha256-Ub2OKfsB+AL09JNRvlvDO+sdGMrghZqqPNPRZj77GDI=",
+        "lastModified": 1798412261,
+        "narHash": "sha256-vnuBYw8zGm29SlmNJDMSLKsZwDhZ/f8N/h5WTICt590=",
         "owner": "internetisalie",
         "repo": "opencode",
-        "rev": "3f4fbe5274e867ec66d252da54a4884019dddcfc",
+        "rev": "b75ead77d1aa470e961ad6877aa649408063e8ba",
         "type": "github"
       },
       "original": {
         "owner": "internetisalie",
-        "ref": "v2.6.4-internetisalie.6",
+        "ref": "v2.6.4-internetisalie.7",
         "repo": "opencode",
         "type": "github"
       }

@@ -4,8 +4,8 @@ FROM oven/bun:1.4.4 AS base
 WORKDIR /app
 
 FROM base AS opencode-pin
-ENV OPENCODE_VERSION=2.6.4-internetisalie.6 \
-    OPENCODE_SHA256=92da719402ebe6765962e318751e19641f9a442f72f3bd89fe1443f9e054fd02
+ENV OPENCODE_VERSION=2.6.4-internetisalie.7 \
+    OPENCODE_SHA256=1eb93fa75536f66c202b08b32edf6da005028f2aaa9baebbba109967f031eaa7
 
 FROM opencode-pin AS opencode-release
 ADD --checksum=sha256:${OPENCODE_SHA256} --chmod=755 https://github.com/internetisalie/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64-baseline /opencode
